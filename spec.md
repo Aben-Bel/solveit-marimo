@@ -44,7 +44,7 @@ solveit-template/
 1. Writes or replaces the answer cell (section 8) with the text `_thinking…_`.
 2. Builds the context (section 6).
 3. Calls the agent (section 7).
-4. Replaces the answer cell with the agent's answer, or with `**Error:** <message>` if any step failed.
+4. Replaces the answer cell with the agent's answer, or with `**Error:** <message>` if any step failed, followed by the Run details block (section 8.4).
 
 5.5 **Add code** creates one code cell for each fenced code block in the answer cell whose language tag is `python` or absent. The cells go directly below the answer cell, in order, and are not run.
 
@@ -58,7 +58,7 @@ solveit-template/
 
 | Cell | Identified by | Representation |
 |---|---|---|
-| Answer | source contains `<!-- ai:answer -->` | `## answer`, followed by its markdown text |
+| Answer | source contains `<!-- ai:answer -->` | `## answer`, followed by its markdown text without the Run details block (section 8.4) |
 | Note | source is a call `mo.md(...)` | `## note`, followed by the string argument, extracted with `ast` |
 | Prompt | source calls `prompt(` | `## prompt`, followed by the text argument |
 | Code | any other cell | `## code` and the source, then `## output` and the output with HTML tags removed, then the standard output. Truncated to 2000 characters. |
@@ -90,13 +90,17 @@ solveit-template/
 | `check_render(indices)` | Renders each listed note (section 10.4) | For each index: how many math expressions rendered, and up to 3 snippets of `$` or LaTeX commands that did not |
 | `run_python(code)` | Runs code in a namespace copied from the kernel globals. Does not change the kernel globals. | Standard output, plus the `repr` of the last expression |
 
-After changing a cell, a page tool re-runs that cell.
+After changing a cell, a page tool re-runs that cell. `read_cell` and `find_cells` see answer cells without their Run details block.
 
-7.5 **System prompt.** The system prompt is fixed text in `solveit.py`:
+7.5 **System prompt.** The system prompt is fixed text in `solveit.py`, one rule per line:
 
-> You assist with Pólya's method. Find the nearest heading above the current prompt that begins `## 1.`, `## 2.`, `## 3.` or `## 4.`, and act for that phase. 1. Understand: identify the unknown, the data and the condition; suggest a figure and notation. 2. Plan: suggest heuristics (a related problem, a simpler or partial problem, working backwards, an auxiliary element, an analogy, splitting into parts, using all the data) and ask questions; do not solve. 3. Carry out: one small step at a time, a few lines of code in a fenced block, which the user runs and checks. 4. Look back: verify the result, find another method, generalise. Ask a clarifying question when the request is unclear. Do not give a full solution unless asked. Change cells only when the user asks you to change the page. Prefer `sub_cells` and `replace_in_cell` over rewriting whole cells. After editing notes, call `check_render` on every changed cell, and report its result before you say you are done. In markdown, write inline math as `$...$` and display math as `$$...$$` on its own line. Be concise.
+> Answer the latest prompt directly. Do not list or summarise the cells above unless asked.
+> Context is only the cells above the prompt. Cells below exist but are not sent, so never call something missing because it is not above.
+> Both $...$ and \(...\) render in marimo. Never call either one wrong.
+> Pólya phases apply only when a "## 1."–"## 4." heading is above the prompt. Without one, answer directly in the same spirit. Never ask which phase the user is in.
+> Never give a full solution unless asked. Never propose page edits unless asked. Ask at most one clarifying question. Be concise.
 
-7.6 The answer is the `result` field of the final `ResultMessage`.
+7.6 The answer is the `result` field of the final `ResultMessage`. Tool calls are read from the same message stream: each `ToolUseBlock` (name and arguments) is paired with the `ToolResultBlock` that has its id. This covers the built-in, page and user tools.
 
 ## 8. Answer cell
 
@@ -112,6 +116,18 @@ If the text contains `"""` or ends with a backslash, the cell is written as `mo.
 8.2 The answer cell sits directly below its prompt cell. A second **Run** replaces it, and never adds another one.
 
 8.3 After it is written, the answer cell is run.
+
+8.4 **Run details.** After the answer (separated by a blank line), the answer cell ends with a collapsed block:
+
+```html
+<details><summary>Run details</summary><ul><li>Sent: <n> cells, <m> characters</li><li><code>name({args})</code> → <code><result></code></li>…<li>Duration: <s> s</li></ul></details>
+```
+
+- `<n>` is the number of cells sent as context (section 6.1) and `<m>` the length of the context. If the agent was not called, the line is `Sent: nothing (the agent was not called)`.
+- There is one item per tool call, in order: the tool name without its `mcp__<server>__` prefix, its arguments as JSON, and the first 200 characters of its result (`error: ` first if the tool failed). With no tool calls, the item is `Tool calls: none`.
+- The duration is the wall time of the Run, from the click to the answer.
+- The block is a single line of HTML, and every value is HTML-escaped with newlines replaced by `⏎`, so no tool result can end the block early, render as math, or add code blocks for **Add code**.
+- The block is never sent as context in later prompts (section 6.2), never shown by the page tools (section 7.4), and ignored by **Add code** and `check_render`.
 
 ## 9. Starter notebook `dialog.py`
 
@@ -227,6 +243,10 @@ The README has these sections:
 14. `check_render` reports no leftovers for `$\epsilon>0$`, nor for `$$S_d=1\tag{8}$$` as its own paragraph. It reports a leftover for `\epsilon>0` with no delimiters.
 15. `run_python` returns standard output and the last expression, and leaves the kernel globals unchanged.
 16. `ANTHROPIC_API_KEY` is not passed to the agent.
+17. The system prompt is exactly the five rules of section 7.5, and none of the earlier rules remain.
+18. The Run details block follows section 8.4: placement after the answer, collapsed, cells and characters sent, every tool call with its arguments and the first 200 characters of its result, the duration, and `Tool calls: none` or `Sent: nothing` when they apply.
+19. The Run details block is not in the context of a later prompt, and `read_cell`, `find_cells`, `check_render` and **Add code** ignore it. Tool results containing newlines, code fences, `</details>`, `$`, `"""` or a trailing backslash cannot break it.
+20. For answers ending in plain text, a newline, a backslash, `"""`, emphasis, dashes, a quote, a code block, display math or an ellipsis, written and then replaced, the answer cell holds exactly the answer and the Run details block, with nothing after it.
 
 ### 12.2 Integration test (live kernel, fake agent)
 
@@ -245,7 +265,7 @@ The test does the following:
 2. Opens the notebook URL in headless Chromium using Playwright. A browser session must exist before the notebook can be found.
 3. Finds the notebook id with `marimo pair list`.
 4. Through `marimo pair execute --notebook <id> --file -`, runs all cells, then clicks **Run** in the first prompt cell using `ctx.set_ui_value(<button>, 1)` inside `async with cm.get_context() as ctx`.
-5. Checks that an answer cell containing `fake answer` sits directly below the prompt cell, both in code mode and in the saved file.
+5. Checks that an answer cell containing `fake answer` sits directly below the prompt cell, both in code mode and in the saved file, and that it ends with the Run details block.
 6. Clicks **Run** again, and checks there is exactly one answer cell.
 7. Clicks **Add code**, and checks that a cell `x = 1` follows the answer cell.
 8. Calls `replace_in_cell` and `add_cell` against the live kernel, and checks the saved file.

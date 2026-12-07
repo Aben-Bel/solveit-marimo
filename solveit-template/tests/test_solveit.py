@@ -3,6 +3,7 @@
 import ast
 import asyncio
 import os
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -68,14 +69,14 @@ async def test_run_writes_thinking_then_answer(page, agent, monkeypatch):
     seen = []
     real_ask = solveit.ask
 
-    async def spy(context, user_fns=()):
+    async def spy(context, user_fns=(), calls=None):
         seen.append(md_value(page.cells[page.index(p.id) + 1].code))
-        return await real_ask(context, user_fns)
+        return await real_ask(context, user_fns, calls)
 
     monkeypatch.setattr(solveit, "ask", spy)
     await solveit.run_prompt(p.id)
     assert seen == [solveit.MARK + "\n_thinking…_"]
-    assert md_value(page.cells[1].code) == solveit.MARK + "\nthe answer"
+    assert solveit.note_text(page.cells[1].code) == "the answer"
     assert page.cells[1].id in page.ran
 
 
@@ -260,8 +261,9 @@ async def test_user_tool_errors_skip_agent(page, agent, prompt_text, env, messag
     p = add_prompt(page, prompt_text)
     await solveit.run_prompt(p.id)
     assert agent.calls == []
-    text = md_value(answer_cells(page)[0].code)
-    assert text.startswith(solveit.MARK + "\n**Error:** ") and message in text
+    text = solveit.note_text(answer_cells(page)[0].code)
+    assert text.startswith("**Error:** ") and message in text
+    assert "Sent: nothing (the agent was not called)" in answer_cells(page)[0].code
 
 
 async def test_user_tools_passed_to_agent(page, agent):
@@ -284,7 +286,7 @@ async def test_answer_placed_below_prompt_and_replaced(page, agent):
     await solveit.run_prompt(p.id)
     assert len(answer_cells(page)) == 1
     i = page.index(p.id)
-    assert md_value(page.cells[i + 1].code) == solveit.MARK + "\nsecond answer"
+    assert solveit.note_text(page.cells[i + 1].code) == "second answer"
     assert page.cells[i + 2].code == "after = 1"
     assert page.codes()[0] == "a = 1"
 
@@ -292,7 +294,8 @@ async def test_answer_placed_below_prompt_and_replaced(page, agent):
 async def test_answer_form(page, agent):
     p = add_prompt(page, "go")
     await solveit.run_prompt(p.id)
-    assert page.cells[1].code == 'mo.md(r"""<!-- ai:answer -->\nthe answer""")'
+    assert page.cells[1].code.startswith('mo.md(r"""<!-- ai:answer -->\nthe answer\n\n<details>')
+    assert page.cells[1].code.endswith('</details>""")')
 
 
 @pytest.mark.parametrize("text", [
@@ -309,12 +312,12 @@ def test_answer_source_is_valid_python(text):
 async def test_error_written_when_agent_fails(page, monkeypatch):
     p = add_prompt(page, "go")
 
-    async def broken(context, user_fns=()):
+    async def broken(context, user_fns=(), calls=None):
         raise RuntimeError("no login")
 
     monkeypatch.setattr(solveit, "ask", broken)
     await solveit.run_prompt(p.id)
-    assert md_value(page.cells[1].code) == solveit.MARK + "\n**Error:** no login"
+    assert solveit.note_text(page.cells[1].code) == "**Error:** no login"
 
 
 # 12.1.9 ---------------------------------------------------------------------
@@ -526,3 +529,152 @@ def test_module_docstring_and_function_docstrings():
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             doc = ast.get_docstring(node)
             assert doc and len(doc.splitlines()) == 1, node.name
+
+
+# ---------------------------------------------------------------- change 1: system prompt
+
+SYSTEM_RULES = [
+    "Answer the latest prompt directly. Do not list or summarise the cells above unless asked.",
+    "Context is only the cells above the prompt. Cells below exist but are not sent, so never "
+    "call something missing because it is not above.",
+    "Both $...$ and \\(...\\) render in marimo. Never call either one wrong.",
+    'Pólya phases apply only when a "## 1."–"## 4." heading is above the prompt. Without one, '
+    "answer directly in the same spirit. Never ask which phase the user is in.",
+    "Never give a full solution unless asked. Never propose page edits unless asked. Ask at most "
+    "one clarifying question. Be concise.",
+]
+
+
+def test_system_prompt_is_exactly_the_five_rules():
+    assert solveit.SYSTEM_PROMPT == "\n".join(SYSTEM_RULES)
+
+
+def test_system_prompt_drops_old_rules():
+    old = ["Find the nearest heading", "act for that phase", "write inline math as `$...$`",
+           "Change cells only when", "call `check_render`"]
+    for phrase in old:
+        assert phrase not in solveit.SYSTEM_PROMPT
+
+
+async def test_agent_receives_new_system_prompt(page, agent):
+    p = add_prompt(page, "go")
+    await solveit.run_prompt(p.id)
+    assert agent.calls[0].options.system_prompt == "\n".join(SYSTEM_RULES)
+
+
+# ---------------------------------------------------------------- change 2: Run details
+
+def tool_use(id_, name, args):
+    from claude_agent_sdk import AssistantMessage, ToolUseBlock
+    return AssistantMessage(content=[ToolUseBlock(id=id_, name=name, input=args)], model="m")
+
+
+def tool_result(id_, content, is_error=False):
+    from claude_agent_sdk import ToolResultBlock, UserMessage
+    return UserMessage(content=[ToolResultBlock(tool_use_id=id_, content=content, is_error=is_error)])
+
+
+def details_of(code):
+    m = re.search(r"<details><summary>Run details</summary>.*?</details>", md_value(code), re.S)
+    assert m, code
+    return m.group(0)
+
+
+async def test_run_details_block(page, agent):
+    page.cells += [FakeCell("a = 1"), FakeCell("hidden = 2  # ai:hide"), FakeCell('mo.md("note")')]
+    p = add_prompt(page, "go")
+    page.cells.append(FakeCell("below = 3"))
+    long_result = "R" * 500
+    agent.before = [
+        tool_use("t1", "mcp__page__read_cell", {"i": 0}),
+        tool_result("t1", [{"type": "text", "text": long_result}]),
+        tool_use("t2", "WebSearch", {"query": "domino tilings"}),
+        tool_result("t2", "search results", is_error=True),
+    ]
+    await solveit.run_prompt(p.id)
+    code = answer_cells(page)[0].code
+    text = md_value(code)
+    details = details_of(code)
+    assert text == f"{solveit.MARK}\nthe answer\n\n{details}"      # block comes after the answer
+    assert "<details open" not in details                          # collapsed
+    context = agent.calls[0].prompt
+    assert f"Sent: 2 cells, {len(context)} characters" in details   # ai:hide and below not counted
+    assert ("<code>read_cell({&quot;i&quot;: 0})</code> → <code>" + "R" * 200 + "</code>") in details
+    assert "R" * 201 not in details
+    assert ("<code>WebSearch({&quot;query&quot;: &quot;domino tilings&quot;})</code> → "
+            "<code>error: search results</code>") in details
+    assert re.search(r"Duration: \d+\.\d s", details)
+
+
+async def test_run_details_without_tool_calls(page, agent):
+    p = add_prompt(page, "go")
+    await solveit.run_prompt(p.id)
+    details = details_of(answer_cells(page)[0].code)
+    assert "Tool calls: none" in details and "Sent: 0 cells" in details
+
+
+async def test_run_details_never_sent_as_context(page, agent):
+    agent.before = [tool_use("t1", "mcp__page__find_cells", {"pattern": "secret"}),
+                    tool_result("t1", "0: secret line")]
+    first = add_prompt(page, "first")
+    await solveit.run_prompt(first.id)
+    assert "Run details" in answer_cells(page)[0].code
+    second = add_prompt(page, "second")
+    await solveit.run_prompt(second.id)
+    context = agent.calls[1].prompt
+    assert "## answer\nthe answer\n\n## prompt" not in context      # earlier prompt comes first
+    assert "## prompt\nfirst\n\n## answer\nthe answer\n\n## current prompt\nsecond" == context
+    assert "Run details" not in context and "details" not in context and "secret" not in context
+    i = page.index(first.id) + 1                                     # page tools hide it too
+    assert "Run details" not in solveit.read_cell(i)
+    assert solveit.read_cell(i) == 'mo.md(r"""<!-- ai:answer -->\nthe answer""")'
+    assert solveit.find_cells("secret|Duration") == ""
+    assert solveit.check_render([i]) == f"{i}: 0 math rendered; not rendered: none"
+
+
+async def test_run_details_escape_hostile_results(page, agent):
+    hostile = 'a\n\n```python\ny = 2\n```\n</details> $x$ """ \\'
+    agent.before = [tool_use("t1", "mcp__page__run_python", {"code": 'print("""hi""")'}),
+                    tool_result("t1", hostile)]
+    agent.answer = "Use this:\n```python\nx = 1\n```"
+    p = add_prompt(page, "go")
+    await solveit.run_prompt(p.id)
+    code = answer_cells(page)[0].code
+    details = details_of(code)
+    assert "\n" not in details                                       # one HTML line, one block
+    assert details.count("</details>") == 1
+    assert solveit.note_text(code) == agent.answer
+    html_out = solveit.mo.md(md_value(code)).text
+    assert html_out.count("<marimo-tex") == 0                        # $x$ in a result is not math
+    await solveit.add_code(p.id)                                     # fences in results are ignored
+    assert page.codes()[2:] == ["x = 1"]
+
+
+def test_strip_details_only_removes_the_block():
+    block = solveit.run_details((1, 10), [["t", {}, "r"]], 0.5)
+    assert solveit.strip_details(f"answer\n\n{block}") == "answer"
+    assert solveit.strip_details("no block here") == "no block here"
+
+
+# ---------------------------------------------------------------- change 3: answer endings
+# Guard for the reported stray "_--" at the end of answers. The cause was not reproduced
+# (see the commit message); this pins that the written answer is exactly the agent's text
+# plus the Run details block, with nothing after it, for endings that take every
+# code path in md_source (raw string, repr fallback) and the thinking placeholder.
+
+ENDINGS = ["Plain.", "Trailing newline\n", "Ends with backslash \\", 'Has """ inside',
+           "Ends with _emphasis_", "Ends with dashes --", "Ends with a quote \"",
+           "Code:\n```python\nx = 1\n```", "Math:\n\n$$a=b$$", "Ellipsis…", "_thinking…_"]
+
+
+@pytest.mark.parametrize("answer", ENDINGS)
+async def test_answer_has_nothing_after_details(page, agent, answer):
+    agent.answer = answer
+    p = add_prompt(page, "go")
+    await solveit.run_prompt(p.id)
+    await solveit.run_prompt(p.id)                                   # replacing must not leave residue
+    code = answer_cells(page)[0].code
+    text = md_value(code)
+    assert text.endswith("</ul></details>")
+    assert solveit.note_text(code) == answer.rstrip()
+    assert "_--" not in text and solveit.THINKING not in text.replace(answer, "")

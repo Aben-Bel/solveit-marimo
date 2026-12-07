@@ -150,11 +150,16 @@ def test_live_kernel_flow(notebook):
     cells = wait_for(answer_below, what="answer cell")
     i = [cid for cid, _ in cells].index(prompt_id)
     assert "<!-- ai:answer -->" in cells[i + 1][1]
+    # Run details come last, collapsed, with nothing after them (guard for stray trailing text)
+    assert re.search(r'<details><summary>Run details</summary><ul><li>Sent: 2 cells, \d+ characters'
+                     r'</li><li>Tool calls: none</li><li>Duration: \d+\.\d s</li></ul></details>"""\)$',
+                     cells[i + 1][1].rstrip()), cells[i + 1][1]
 
     def file_answer_below():
         saved = saved_cells(nb.path)
         j = next(k for k, body in enumerate(saved) if PROMPT1 in body)
-        return "fake answer" in saved[j + 1] and "<!-- ai:answer -->" in saved[j + 1]
+        return ("fake answer" in saved[j + 1] and "<!-- ai:answer -->" in saved[j + 1]
+                and re.search(r'</details>\s*"""\)\s*$', saved[j + 1]))
     wait_for(file_answer_below, what="answer in saved file")
 
     # 6. Run again: still exactly one answer cell

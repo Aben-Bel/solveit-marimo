@@ -116,6 +116,7 @@ class FakeAgent:
     def __init__(self, answer="the answer"):
         self.answer = answer
         self.calls = []
+        self.before = []          # messages (e.g. tool calls) yielded before the result
 
     def __call__(self, *, prompt, options):
         self.calls.append(SimpleNamespace(
@@ -126,6 +127,8 @@ class FakeAgent:
         return self._messages()
 
     async def _messages(self):
+        for message in self.before:
+            yield message
         yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False,
                             num_turns=1, session_id="s", result=self.answer)
 

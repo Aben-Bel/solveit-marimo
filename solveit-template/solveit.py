@@ -5,10 +5,11 @@ Run starts a background task that writes `_thinking…_` into the answer cell
 directly below the prompt, rebuilds the context from every cell above the
 prompt (notes, code, outputs, earlier answers; `ai:hide` cells skipped), makes
 one `claude_agent_sdk.query` call and writes the result back as an editable
-`mo.md` cell. Add code copies fenced python blocks from the answer into cells.
-The page is read and edited through marimo code mode (`marimo._code_mode`),
-which needs the document context marimo sets for `marimo pair execute`; a
-browser click lacks it, so the click is relayed through `marimo pair execute`.
+`mo.md` cell, followed by a collapsed Run details block (cells and characters
+sent, tool calls, duration) that is never sent back to the agent.
+Add code copies fenced python blocks from the answer into cells.
+Code mode (`marimo._code_mode`) needs the document context that marimo sets
+only for `marimo pair execute`, so browser clicks are relayed through it.
 The agent gets WebSearch/WebFetch, eight page tools and the user's &`fn` tools,
 and authenticates with the Claude Code login (ANTHROPIC_API_KEY is removed).
 """
@@ -23,12 +24,17 @@ import json
 import os
 import re
 import sys
+import time
 import typing
 
 import marimo as mo
 from claude_agent_sdk import (
+    AssistantMessage,
     ClaudeAgentOptions,
     ResultMessage,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
     create_sdk_mcp_server,
     query,
     tool,
@@ -41,20 +47,18 @@ FAKE_ANSWER = "fake answer\n```python\nx = 1\n```"
 BUILTIN_TOOLS = ["WebSearch", "WebFetch"]
 TOOL_TYPES = (int, float, str, bool)
 SYSTEM_PROMPT = (
-    "You assist with Pólya's method. Find the nearest heading above the current prompt that "
-    "begins `## 1.`, `## 2.`, `## 3.` or `## 4.`, and act for that phase. 1. Understand: "
-    "identify the unknown, the data and the condition; suggest a figure and notation. 2. Plan: "
-    "suggest heuristics (a related problem, a simpler or partial problem, working backwards, an "
-    "auxiliary element, an analogy, splitting into parts, using all the data) and ask questions; "
-    "do not solve. 3. Carry out: one small step at a time, a few lines of code in a fenced block, "
-    "which the user runs and checks. 4. Look back: verify the result, find another method, "
-    "generalise. Ask a clarifying question when the request is unclear. Do not give a full "
-    "solution unless asked. Change cells only when the user asks you to change the page. Prefer "
-    "`sub_cells` and `replace_in_cell` over rewriting whole cells. After editing notes, call "
-    "`check_render` on every changed cell, and report its result before you say you are done. In "
-    "markdown, write inline math as `$...$` and display math as `$$...$$` on its own line. Be "
-    "concise."
+    "Answer the latest prompt directly. Do not list or summarise the cells above unless asked.\n"
+    "Context is only the cells above the prompt. Cells below exist but are not sent, so never "
+    "call something missing because it is not above.\n"
+    "Both $...$ and \\(...\\) render in marimo. Never call either one wrong.\n"
+    "P\u00f3lya phases apply only when a \"## 1.\"\u2013\"## 4.\" heading is above the prompt. "
+    "Without one, answer directly in the same spirit. Never ask which phase the user is in.\n"
+    "Never give a full solution unless asked. Never propose page edits unless asked. Ask at most "
+    "one clarifying question. Be concise."
 )
+DETAILS_OPEN = "<details><summary>Run details</summary>"
+DETAILS_RE = re.compile(r"\s*<details><summary>Run details</summary>.*?</details>", re.S)
+PREVIEW = 200
 
 _prompts = {}  # prompt cell id -> (text, run button, add-code button, notebook filename)
 _tasks = set()  # strong references to running background tasks
@@ -204,11 +208,23 @@ def cell_kind(code):
     return "code"
 
 
+def strip_details(text):
+    """Remove the Run details block from answer text or source."""
+    return DETAILS_RE.sub("", text)
+
+
 def note_text(code):
-    """Return the markdown text of a note or answer cell (without the answer mark)."""
+    """Return the markdown text of a note, or of an answer without its mark and Run details."""
     call = _parse_call(code)
     text = _first_arg(code, call) if call is not None else code
-    return text.replace(MARK + "\n", "", 1).replace(MARK, "", 1)
+    if MARK not in text:
+        return text
+    return strip_details(text.replace(MARK + "\n", "", 1).replace(MARK, "", 1))
+
+
+def _source(cell):
+    """Return a cell's source as the agent may see it (answers without Run details)."""
+    return strip_details(cell.code) if cell_kind(cell.code) == "answer" else cell.code
 
 
 def prompt_text(code):
@@ -252,16 +268,20 @@ def inject(text, env):
     return re.sub(r"\$`([^`]+)`", value, text)
 
 
-def build_context(ctx, cell_id, text):
-    """Build the agent's context: every visible cell above cell_id, then the current prompt."""
-    parts = []
+def context_cells(ctx, cell_id):
+    """Return the cells sent as context: every cell above cell_id without `ai:hide`."""
+    cells = []
     for cell in ctx.cells.values():
         if cell.id == cell_id:
-            break
+            return cells
         if "ai:hide" not in cell.code:
-            parts.append(describe(cell))
-    else:
-        raise ValueError(f"prompt cell {cell_id} is not on the page")
+            cells.append(cell)
+    raise ValueError(f"prompt cell {cell_id} is not on the page")
+
+
+def build_context(ctx, cell_id, text):
+    """Build the agent's context: every visible cell above cell_id, then the current prompt."""
+    parts = [describe(cell) for cell in context_cells(ctx, cell_id)]
     parts.append("## current prompt\n" + inject(text, ctx.globals))
     return "\n\n".join(parts)
 
@@ -360,17 +380,39 @@ async def write_answer(cell_id, text):
         ctx.run_cell(target)
 
 
+def _esc(text):
+    """Escape text for one line of the Run details HTML block."""
+    return html.escape(str(text)).replace("\r", "").replace("\n", " \u23ce ")
+
+
+def run_details(sent, calls, seconds):
+    """Return the collapsed Run details block: what was sent, each tool call, the duration."""
+    items = [f"Sent: {sent[0]} cells, {sent[1]} characters" if sent
+             else "Sent: nothing (the agent was not called)"]
+    for name, args, result in calls:
+        call = f"{name}({json.dumps(args, ensure_ascii=False)})"
+        items.append(f"<code>{_esc(call)}</code> \u2192 <code>{_esc(result[:PREVIEW])}</code>")
+    if not calls:
+        items.append("Tool calls: none")
+    items.append(f"Duration: {seconds:.1f} s")
+    return DETAILS_OPEN + "<ul>" + "".join(f"<li>{i}</li>" for i in items) + "</ul></details>"
+
+
 async def run_prompt(cell_id):
-    """Run the prompt in cell_id: thinking marker, context, agent call, answer."""
+    """Run the prompt in cell_id: thinking marker, context, agent call, answer and Run details."""
+    start, sent, calls = time.monotonic(), None, []
     try:
         await write_answer(cell_id, THINKING)
         ctx = _context()
         text = _prompts[cell_id][0]
         context = build_context(ctx, cell_id, text)
-        answer = await ask(context, user_tools(text, ctx.globals))
+        tools = user_tools(text, ctx.globals)
+        sent = (len(context_cells(ctx, cell_id)), len(context))
+        answer = await ask(context, tools, calls)
     except Exception as e:
         answer = f"**Error:** {e}"
-    await write_answer(cell_id, answer)
+    details = run_details(sent, calls, time.monotonic() - start)
+    await write_answer(cell_id, f"{answer.rstrip()}\n\n{details}")
 
 
 def code_blocks(text):
@@ -400,16 +442,17 @@ def read_cell(i: int) -> str:
     cell = _cells(_context())[i]
     if cell_kind(cell.code) == "code":
         return _cut(f"{cell.code}\n## output\n{_output_text(cell)}")
-    return _cut(cell.code)
+    return _cut(_source(cell))
 
 
 def find_cells(pattern: str) -> str:
     """Return `index: first matching line` for each cell whose source matches pattern."""
     rx, lines = re.compile(pattern), []
     for i, cell in enumerate(_cells(_context())):
-        hit = next((line for line in cell.code.splitlines() if rx.search(line)), None)
-        if hit is None and rx.search(cell.code):
-            hit = cell.code.splitlines()[0] if cell.code else ""
+        code = _source(cell)
+        hit = next((line for line in code.splitlines() if rx.search(line)), None)
+        if hit is None and rx.search(code):
+            hit = code.splitlines()[0] if code else ""
         if hit is not None:
             lines.append(f"{i}: {hit}")
     return _cut("\n".join(lines))
@@ -549,14 +592,39 @@ def agent_options(user_fns):
                               mcp_servers=servers, allowed_tools=allowed)
 
 
-async def ask(context, user_fns=()):
-    """Send context to Claude in a new session and return the final result text."""
+def _result_text(block):
+    """Return the text of a tool result block."""
+    content = block.content
+    if isinstance(content, list):
+        content = "\n".join(c.get("text", json.dumps(c)) if isinstance(c, dict) else str(c)
+                            for c in content)
+    text = "" if content is None else str(content)
+    return f"error: {text}" if block.is_error else text
+
+
+def _tool_name(name):
+    """Return a tool name without its `mcp__<server>__` prefix."""
+    return re.sub(r"^mcp__[^_]+__", "", name)
+
+
+async def ask(context, user_fns=(), calls=None):
+    """Send context to Claude in a new session; return the result and append its tool calls."""
+    calls = [] if calls is None else calls
     if os.environ.get("SOLVEIT_FAKE_AGENT") == "1":
         return FAKE_ANSWER
     os.environ.pop("ANTHROPIC_API_KEY", None)  # the SDK passes os.environ on; use the login
-    answer = ""
+    answer, pending = "", {}
     async for message in query(prompt=context, options=agent_options(list(user_fns))):
-        if isinstance(message, ResultMessage):
+        if isinstance(message, AssistantMessage):
+            for block in message.content:
+                if isinstance(block, ToolUseBlock):
+                    pending[block.id] = len(calls)
+                    calls.append([_tool_name(block.name), block.input, ""])
+        elif isinstance(message, UserMessage) and isinstance(message.content, list):
+            for block in message.content:
+                if isinstance(block, ToolResultBlock) and block.tool_use_id in pending:
+                    calls[pending[block.tool_use_id]][2] = _result_text(block)
+        elif isinstance(message, ResultMessage):
             if message.is_error:
                 raise RuntimeError(message.result or "the agent returned an error")
             answer = message.result or ""
