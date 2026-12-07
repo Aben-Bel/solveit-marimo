@@ -11,7 +11,10 @@ from conftest import FakeCell, add_prompt
 
 
 def md_value(source):
+    """Evaluate the string argument of a mo.md(...) source, inside any .callout(...)."""
     call = ast.parse(source).body[0].value
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "callout":
+        call = call.func.value
     return ast.literal_eval(call.args[0])
 
 
@@ -278,3 +281,41 @@ async def test_page_tools_do_not_show_hidden_cells(page, agent):
     assert solveit.read_cell(0) == "cell 0 is hidden from you (ai:hide)"
     assert "public = 2" in solveit.read_cell(1)
     assert solveit.find_cells("=") == "1: public = 2"
+
+
+async def test_answers_and_notes_show_only_rendered_text(page, agent):
+    p = add_prompt(page, "go")
+    agent.answer = "Try:\n```python\nx = 1\n```"
+    await solveit.run_prompt(p.id)
+    assert page.cells[1].hide_code is True                            # answer: rendered only
+    await solveit.add_code(p.id)
+    assert page.cells[2].hide_code is False                           # code from Add code: visible
+    await solveit.add_cell(0, "a note", "note")
+    await solveit.add_cell(0, "y = 2", "code")
+    assert [c.hide_code for c in page.cells[1:3]] == [False, True]   # code cell, then the note
+
+
+
+async def test_prompts_and_answers_are_coloured_notes_are_not(page, agent, monkeypatch):
+    from types import SimpleNamespace
+    page.cells.append(FakeCell('mo.md(r"""my note""")'))
+    p = add_prompt(page, "go")
+    await solveit.run_prompt(p.id)
+    assert page.cells[0].code == 'mo.md(r"""my note""")'               # notes stay plain
+    assert page.cells[2].code.endswith(f'.callout("{solveit.ANSWER_COLOR}")')
+    await solveit.toggle_hide(p.id)
+    assert page.cells[2].code.endswith(f'.callout("{solveit.HIDDEN_COLOR}")')   # hidden: grey
+    await solveit.toggle_hide(p.id)
+    assert page.cells[2].code.endswith(f'.callout("{solveit.ANSWER_COLOR}")')
+    graph = SimpleNamespace(cells={"c": SimpleNamespace(code='prompt("""x""")')})
+    monkeypatch.setattr(solveit, "_runtime",
+                        lambda: SimpleNamespace(cell_id="c", filename=None, graph=graph))
+    out = solveit.prompt("x").text
+    assert out.startswith("<marimo-callout-output") and solveit.PROMPT_COLOR in out
+
+
+def test_old_answers_without_colour_still_read():
+    old = 'mo.md(r"""<!-- ai:answer -->\nold answer""")'
+    assert solveit.cell_kind(old) == "answer" and solveit.note_text(old) == "old answer"
+    note = 'mo.md(r"""a note""").callout("warn")'                     # a user's coloured note
+    assert solveit.cell_kind(note) == "note" and solveit.note_text(note) == "a note"

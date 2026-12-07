@@ -23,6 +23,7 @@ class FakeCell:
     output: object = None
     console_outputs: list = field(default_factory=list)
     id: str = field(default_factory=lambda: f"c{next(_ids)}")
+    hide_code: bool = False
 
 
 def html_output(data, mimetype="text/html"):
@@ -93,7 +94,7 @@ class FakeCtx:
 
     def create_cell(self, code, *, after=None, hide_code=True):
         assert self.entered, "edits need `async with`"
-        cell = FakeCell(code)
+        cell = FakeCell(code, hide_code=hide_code)
         self.page.cells.insert(self.page.index(after) + 1, cell)
         return cell.id
 

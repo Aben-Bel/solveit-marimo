@@ -36,7 +36,7 @@ solveit-template/
 
 5.1 A prompt cell is a code cell of the form `prompt("""<text>""")`.
 
-5.2 `prompt(text)` records the id of the cell that called it (section 10.2), and returns three buttons side by side: **Run**, **Add code** and **Hide from Claude** (section 5.9).
+5.2 `prompt(text)` records the id of the cell that called it (section 10.2), and returns three buttons side by side: **Run**, **Add code** and **Hide from Claude** (section 5.9). The buttons are wrapped in a green callout (`.callout("success")`), grey (`neutral`) when the prompt is hidden, so prompts carry a coloured bar on the left.
 
 5.3 Running or re-running a prompt cell never calls the agent. The agent is called only when **Run** is clicked.
 
@@ -148,6 +148,8 @@ mo.md(r"""<!-- ai:answer -->
 ```
 
 If the text contains `"""` or ends with a backslash, the cell is written as `mo.md(<repr of the text>)` instead.
+
+The answer's output is a blue callout: the source ends with `.callout("info")` (`neutral`, grey, when hidden), and every reader of answer cells unwraps it; older answers without it still read as answers. Notes stay uncoloured. The answer cell is created with hidden code (`hide_code=True`), so it shows only the rendered markdown, like a markdown cell; the source appears only while the user edits it. Notes added by the `add_cell` page tool are created the same way; code cells (from Add code or `add_cell`) keep their code visible.
 
 8.2 The answer cell sits directly below its prompt cell. A second **Run** replaces it, and never adds another one.
 
@@ -325,7 +327,7 @@ The test does the following:
 2. Opens the notebook URL in headless Chromium using Playwright. A browser session must exist before the notebook can be found.
 3. Finds the notebook id with `marimo pair list`.
 4. Through `marimo pair execute --notebook <id> --file -`, runs all cells, then clicks **Run** in the first prompt cell using `ctx.set_ui_value(<button>, 1)` inside `async with cm.get_context() as ctx`.
-5. Checks that an answer cell containing `fake answer` sits directly below the prompt cell, both in code mode and in the saved file, and that it ends with the Run details block.
+5. Checks that an answer cell containing `fake answer` sits directly below the prompt cell, both in code mode and in the saved file (with hidden code), and that it ends with the Run details block.
 6. Clicks **Run** again, and checks there is exactly one answer cell.
 7. Clicks **Add code**, and checks that a cell `x = 1` follows the answer cell.
 8. Calls `replace_in_cell` and `add_cell` against the live kernel, and checks the saved file.

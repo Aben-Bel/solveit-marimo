@@ -111,6 +111,7 @@ CODE_STATUS = "<!-- add_code ai:hide -->"
 HIDE_LINE = "# ai:hide"                                  # first line of a hidden prompt cell
 HIDDEN_NOTE = "<!-- ai:hide --> _hidden from Claude_"    # first line of a hidden answer
 SENT_DIR = os.path.join("__marimo__", "solveit")          # exact Run requests, per prompt cell
+PROMPT_COLOR, ANSWER_COLOR, HIDDEN_COLOR = "success", "info", "neutral"   # mo.callout kinds
 _prompts = {}  # prompt cell id -> (text, run, add-code, notebook filename, hide button)
 _kinds = {}  # cell id -> "prompt", "annotate" or "paper" (load_paper; text is the url)
 _tasks = set()  # strong references to running background tasks
@@ -165,7 +166,8 @@ def _buttons(text, kind):
     hide = mo.ui.button(value=0, label=label, on_click=lambda v: _click(cell_id, "hide", v))
     _prompts[cell_id] = (text, run, add, getattr(rc, "filename", None), hide)
     _kinds[cell_id] = kind
-    return mo.hstack([run, add, hide], justify="start")
+    color = HIDDEN_COLOR if label == "Show to Claude" else PROMPT_COLOR
+    return mo.hstack([run, add, hide], justify="start").callout(color)
 
 
 def _hidden_now(rc, cell_id):
@@ -240,13 +242,17 @@ async def _relay(cell_id, action):
 
 
 def _parse_call(code):
-    """Return the single top-level call expression in code, or None."""
+    """Return the single top-level call in code (inside any `.callout(...)`), or None."""
     try:
         body = ast.parse(code).body
     except SyntaxError:
         return None
     if len(body) == 1 and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Call):
-        return body[0].value
+        call = body[0].value
+        f = call.func                       # `<call>.callout(kind)` colours an output: unwrap it
+        if isinstance(f, ast.Attribute) and f.attr == "callout" and isinstance(f.value, ast.Call):
+            return f.value
+        return call
     return None
 
 
@@ -455,8 +461,9 @@ def md_source(text):
 
 
 def answer_source(text, hidden=False):
-    """Return the source of an answer cell holding text, marked hidden from Claude if asked."""
-    return md_source(f"{MARK}\n{HIDDEN_NOTE}\n\n{text}" if hidden else f"{MARK}\n{text}")
+    """Return the source of an answer cell holding text, coloured, marked hidden if asked."""
+    body = f"{MARK}\n{HIDDEN_NOTE}\n\n{text}" if hidden else f"{MARK}\n{text}"
+    return f'{md_source(body)}.callout("{HIDDEN_COLOR if hidden else ANSWER_COLOR}")'
 
 
 def _cells(ctx):
@@ -483,7 +490,7 @@ async def write_answer(cell_id, text):
             ctx.edit_cell(below.id, code=source)
             target = below.id
         else:
-            target = ctx.create_cell(source, after=cell_id, hide_code=False)
+            target = ctx.create_cell(source, after=cell_id, hide_code=True)
         ctx.run_cell(target)
 
 
@@ -1013,7 +1020,7 @@ async def add_cell(after: int, content: str, kind: str) -> str:
     async with _edit() as ctx:
         cells = _cells(ctx)
         ctx.create_cell(md_source(content) if kind == "note" else content,
-                        after=cells[after].id, hide_code=False)
+                        after=cells[after].id, hide_code=kind == "note")
     return str(after + 1)
 
 

@@ -156,7 +156,8 @@ def test_live_kernel_flow(notebook):
     # Run details come last, collapsed, with nothing after them (guard for stray trailing text)
     m = re.search(r'<details><summary>Run details</summary><ul><li>Sent: 2 cells, \d+ characters'
                   r'</li><li>Exact text sent: (__marimo__/solveit/sent-\w+\.md)</li>'
-                  r'<li>Tool calls: none</li><li>Duration: \d+\.\d s</li></ul></details>"""\)$',
+                  r'<li>Tool calls: none</li><li>Duration: \d+\.\d s</li></ul></details>"""\)'
+                  r'\.callout\("info"\)$',
                   cells[i + 1][1].rstrip())
     assert m, cells[i + 1][1]
     sent = (nb.folder / m.group(1)).read_text()                 # the exact request, on disk
@@ -167,8 +168,11 @@ def test_live_kernel_flow(notebook):
         saved = saved_cells(nb.path)
         j = next(k for k, body in enumerate(saved) if PROMPT1 in body)
         return ("fake answer" in saved[j + 1] and "<!-- ai:answer -->" in saved[j + 1]
-                and re.search(r'</details>\s*"""\)\s*$', saved[j + 1]))
+                and re.search(r'</details>\s*"""\)\.callout\("info"\)\s*$', saved[j + 1]))
     wait_for(file_answer_below, what="answer in saved file")
+    # the answer cell shows only its rendered markdown (code hidden), like excerpt cells
+    assert re.search(r'@app\.cell\(hide_code=True\)\ndef _\(mo\):\s+mo\.md\(r?"""\s*<!-- ai:answer -->',
+                     nb.path.read_text()), nb.path.read_text()
 
     # 6. Run again: still exactly one answer cell
     nb.click(prompt_id, "run")

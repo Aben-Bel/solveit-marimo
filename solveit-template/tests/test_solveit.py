@@ -17,8 +17,10 @@ def answer_cells(page):
 
 
 def md_value(source):
-    """Evaluate the string argument of a mo.md(...) source."""
+    """Evaluate the string argument of a mo.md(...) source, inside any .callout(...)."""
     call = ast.parse(source).body[0].value
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "callout":
+        call = call.func.value
     return ast.literal_eval(call.args[0])
 
 
@@ -295,7 +297,7 @@ async def test_answer_form(page, agent):
     p = add_prompt(page, "go")
     await solveit.run_prompt(p.id)
     assert page.cells[1].code.startswith('mo.md(r"""<!-- ai:answer -->\nthe answer\n\n<details>')
-    assert page.cells[1].code.endswith('</details>""")')
+    assert page.cells[1].code.endswith('</details>""").callout("info")')
 
 
 @pytest.mark.parametrize("text", [
@@ -306,7 +308,7 @@ def test_answer_source_is_valid_python(text):
     src = solveit.answer_source(text)
     assert md_value(src) == solveit.MARK + "\n" + text
     if '"""' in text or text.endswith("\\"):
-        assert src == f"mo.md({(solveit.MARK + chr(10) + text)!r})"
+        assert src == f'mo.md({(solveit.MARK + chr(10) + text)!r}).callout("info")'
 
 
 async def test_error_written_when_agent_fails(page, monkeypatch):
@@ -640,7 +642,7 @@ async def test_run_details_never_sent_as_context(page, agent):
     assert "Run details" not in context and "details" not in context and "secret" not in context
     i = page.index(first.id) + 1                                     # page tools hide it too
     assert "Run details" not in solveit.read_cell(i)
-    assert solveit.read_cell(i) == 'mo.md(r"""<!-- ai:answer -->\nthe answer""")'
+    assert solveit.read_cell(i) == 'mo.md(r"""<!-- ai:answer -->\nthe answer""").callout("info")'
     assert solveit.find_cells("secret|Duration") == ""
     assert solveit.check_render([i]) == f"{i}: 0 math rendered; not rendered: none"
 

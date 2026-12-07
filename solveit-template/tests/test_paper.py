@@ -19,8 +19,11 @@ SMALL = (DATA / "small_paper.html").read_text()
 
 
 def md_value(source):
-    """Evaluate the string argument of a mo.md(...) source."""
-    return ast.literal_eval(ast.parse(source).body[0].value.args[0])
+    """Evaluate the string argument of a mo.md(...) source, inside any .callout(...)."""
+    call = ast.parse(source).body[0].value
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "callout":
+        call = call.func.value
+    return ast.literal_eval(call.args[0])
 
 
 def excerpt(text, url=URL):
