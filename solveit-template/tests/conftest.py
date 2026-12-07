@@ -138,6 +138,7 @@ def page(monkeypatch):
     p = FakePage()
     monkeypatch.setattr(solveit, "_context", p.ctx)
     monkeypatch.setattr(solveit, "_prompts", {})
+    monkeypatch.setattr(solveit, "_kinds", {})
     return p
 
 
@@ -149,9 +150,10 @@ def agent(monkeypatch):
     return a
 
 
-def add_prompt(page, text, at=None):
-    """Put a prompt cell on the fake page and register its text as prompt() would."""
-    cell = FakeCell(f'prompt("""{text}""")')
+def add_prompt(page, text, at=None, kind="prompt"):
+    """Put a prompt (or annotate) cell on the fake page and register it as prompt() would."""
+    cell = FakeCell(f'{kind}("""{text}""")')
     page.cells.insert(len(page.cells) if at is None else at, cell)
     solveit._prompts[cell.id] = (text, None, None, None)
+    solveit._kinds[cell.id] = kind
     return cell

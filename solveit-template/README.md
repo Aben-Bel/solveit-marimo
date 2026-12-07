@@ -21,7 +21,7 @@ If `solveit-template` already has a `.venv` (for example after running the tests
 
 ## Usage
 
-- Work through the four headings (`## 1.` to `## 4.`) in order. Write the problem, notes and code above the prompt you run; the assistant sees every cell above it, including code output and earlier answers.
+- The four headings (`## 1.` to `## 4.`) in `dialog.py` are an optional scaffold; the assistant keeps Pólya's method in mind whether or not they are there. Write the problem, notes and code above the prompt you run; the assistant sees every cell above it, including code output and earlier answers.
 - After editing a prompt's text, re-run the cell, then click **Run**. The answer appears directly below the prompt; running again replaces it.
 - Use **Add code** to turn the python code blocks of an answer into code cells (they are not run).
 - Edit or delete answers to steer the assistant; the context is rebuilt from the page on every **Run**.
@@ -29,6 +29,15 @@ If `solveit-template` already has a `.venv` (for example after running the tests
 - `` &`fn` `` (or `` &`[f, g]` ``) gives the assistant a function as a tool. Every parameter needs a type hint of `int`, `float`, `str` or `bool`, and the function needs a docstring.
 - Put `ai:hide` anywhere in a cell (for example in a comment) to keep it out of the context.
 - Ask the assistant to change the page when you want it to edit cells.
+
+## Reading a paper
+
+Read a paper the way *The Annotated Turing* reads Turing: one excerpt at a time, with an annotation under each.
+
+1. In a new cell, run `load_paper("https://arxiv.org/abs/2606.24218")` (an arXiv link or id), then click **Load paper**. The paper appears below as one cell per paragraph, equation and figure. This works for papers that have an HTML version on arXiv.
+2. Under any excerpt, add a cell `annotate()` and click **Run**. The answer explains that excerpt line by line: every symbol defined, every step shown, background first, a numerical check where possible, and one question to test yourself.
+3. `annotate("""Why must the determinant be 1?""")` asks about the excerpt with your own question.
+4. Write your own explanation in a note under an excerpt, then put `annotate()` under your note: it checks your explanation instead of writing its own.
 
 ## Export
 

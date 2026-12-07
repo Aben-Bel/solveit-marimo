@@ -2,13 +2,13 @@
 
 ## 1. Scope
 
-This document specifies a template folder for solving problems in a marimo notebook with an AI assistant. A user copies the folder once per problem. The notebook is structured around Pólya's four phases of problem solving: understand the problem, make a plan, carry out the plan, look back. A prompt cell sends the content of the page above it to Claude through the Claude Agent SDK, and the answer is inserted into the notebook as an editable markdown cell.
+This document specifies a template folder for solving problems in a marimo notebook with an AI assistant. A user copies the folder once per problem. The notebook is structured around Pólya's four phases of problem solving: understand the problem, make a plan, carry out the plan, look back. A prompt cell sends the content of the page above it to Claude through the Claude Agent SDK, and the answer is inserted into the notebook as an editable markdown cell. The same notebook can be used to read a paper the way Petzold reads Turing in *The Annotated Turing*: the paper is loaded as excerpt cells, and an annotate cell under an excerpt asks for a line-by-line annotation of it.
 
 ## 2. Principles
 
 1. **Shared context.** The assistant receives every cell above the prompt: notes, code, code output and earlier answers.
 2. **Rebuilt context.** The context is rebuilt from the page on every run. If the user edits or deletes an answer, the assistant's next run sees the change.
-3. **Small steps.** The assistant supports one small, verifiable step at a time and does not give a full solution unless the user asks for one.
+3. **Small steps.** The assistant supports one small, verifiable step at a time and does not give a full solution unless the user asks for one. An annotation explains the paper's own derivations in full; that is not a solution to the user's problem.
 4. **Verification.** The assistant checks the result of any change it makes before it reports that the change is done.
 
 ## 3. Deliverable
@@ -50,6 +50,16 @@ solveit-template/
 
 5.6 The prompt text is the `text` argument from the cell's most recent run.
 
+5.7 **Annotate cell.** `annotate("""<text>""")` behaves exactly like a prompt cell (5.2 to 5.6), with two differences: the agent gets the annotation system prompt (section 7.7) instead of the system prompt, and empty text is sent as `Annotate the excerpt directly above.`
+
+5.8 **Load paper.** `load_paper(url)` records its cell id and returns one button, **Load paper**. Running the cell never fetches anything. Clicking the button starts a background task that:
+1. Turns `url` into an arXiv HTML URL: `arxiv.org/abs/<id>`, `arxiv.org/pdf/<id>[.pdf]` and `arxiv.org/html/<id>` (with or without `www.`, `export.`, the scheme, a trailing slash) and a bare new-style id `NNNN.NNNNN[vN]` all become `https://arxiv.org/html/<id>`. Any other `http(s)` URL is used as given. Anything else is an error.
+2. Stops with the error `this paper is already on the page (<n> excerpt cells)` if any cell already holds an excerpt of that URL.
+3. Downloads the page with the standard library (`User-Agent: solveit`, 30 s timeout). HTTP 404 gives an error explaining that arXiv has HTML only for papers it could convert.
+4. Splits the paper into blocks (section 8.5) and inserts one excerpt cell per block directly below the load cell, in order, with hidden code, and runs each one.
+
+On any error, nothing is inserted: a status note `**load_paper failed:** <message>` is written directly below the load cell (replacing an earlier status note there) and run. The status note contains `ai:hide`, so it is never sent as context. A successful load removes it.
+
 ## 6. Context
 
 6.1 The context consists of every cell above the prompt cell, in page order. A cell whose source contains `ai:hide` is excluded.
@@ -59,8 +69,10 @@ solveit-template/
 | Cell | Identified by | Representation |
 |---|---|---|
 | Answer | source contains `<!-- ai:answer -->` | `## answer`, followed by its markdown text without the Run details block (section 8.4) |
-| Note | source is a call `mo.md(...)` | `## note`, followed by the string argument, extracted with `ast` |
+| Note | source is a call `mo.md(...)` and is not an excerpt | `## note`, followed by the string argument, extracted with `ast` |
+| Excerpt | a note whose string argument starts with `<!-- paper: <url> -->` (leading whitespace allowed) | `## excerpt`, followed by the string argument without that first line |
 | Prompt | source calls `prompt(` | `## prompt`, followed by the text argument |
+| Annotate | source calls `annotate(` | `## annotate`, followed by the text argument, or `Annotate the excerpt directly above.` if it is empty |
 | Code | any other cell | `## code` and the source, then `## output` and the output with HTML tags removed, then the standard output. Truncated to 2000 characters. |
 
 6.3 The prompt text comes last, under the heading `## current prompt`.
@@ -97,10 +109,24 @@ After changing a cell, a page tool re-runs that cell. `read_cell` and `find_cell
 > Answer the latest prompt directly. Do not list or summarise the cells above unless asked.
 > Context is only the cells above the prompt. Cells below exist but are not sent, so never call something missing because it is not above.
 > Both $...$ and \(...\) render in marimo. Never call either one wrong.
-> Pólya phases apply only when a "## 1."–"## 4." heading is above the prompt. Without one, answer directly in the same spirit. Never ask which phase the user is in.
-> Never give a full solution unless asked. Never propose page edits unless asked. Ask at most one clarifying question. Be concise.
+> Keep Pólya's method in mind as a way of thinking (understand the problem, make a plan, carry it out, look back), not as steps to announce or headings to look for. Never ask which phase the user is in.
+> Never give a full solution unless asked. Never propose page edits unless asked. Ask at most one clarifying question. Be concise: no filler, no repetition, short sentences. Concise is not brief: never drop a step, definition or check to save space.
 
 7.6 The answer is the `result` field of the final `ResultMessage`. Tool calls are read from the same message stream: each `ToolUseBlock` (name and arguments) is paired with the `ToolResultBlock` that has its id. This covers the built-in, page and user tools.
+
+7.7 **Annotation system prompt.** Used for annotate cells (section 5.7), one rule per line:
+
+> Annotate the paper the way Petzold annotates Turing: line by line, nothing assumed.
+> Explain the excerpt directly above the prompt, in its order. Do not jump ahead in the paper.
+> Define every symbol and term the first time it appears, and say what it means here.
+> If the excerpt relies on background not yet on the page, give that background first, briefly.
+> Show every step of every derivation. Never write "it follows that" without the step.
+> Where a claim can be checked with numbers, check it with a small example.
+> Point out errors, gaps or unstated assumptions in the paper.
+> Cells marked ## excerpt are text from the paper. A ## note may be the user's own writing or pasted paper text; judge from its content. If the cell directly above the prompt is the user's own writing, check it for mistakes and gaps instead of rewriting it.
+> End with one question the reader should now be able to answer.
+> *(the context, math and Pólya rules of section 7.5, word for word)*
+> Never propose page edits unless asked. Be concise: no filler, no repetition, short sentences. Concise is not brief: never drop a step, definition or check to save space.
 
 ## 8. Answer cell
 
@@ -129,11 +155,18 @@ If the text contains `"""` or ends with a backslash, the cell is written as `mo.
 - The block is a single line of HTML, and every value is HTML-escaped with newlines replaced by `⏎`, so no tool result can end the block early, render as math, or add code blocks for **Add code**.
 - The block is never sent as context in later prompts (section 6.2), never shown by the page tools (section 7.4), and ignored by **Add code** and `check_render`.
 
+8.5 **Excerpt cells.** An excerpt cell is `mo.md(r"""<!-- paper: <url> -->` + newline + `<block>""")`, written like an answer cell (8.1) and run after it is created. `load_paper` reads only the paper (`<article class="ltx_document">` of arXiv's LaTeXML HTML), leaving out navigation, the author block, footnote marks and scripts. Blocks, in page order:
+- each paragraph (`p.ltx_p`) and each figure caption;
+- each numbered equation or equation group, with one `$$<LaTeX> \tag{<n>}$$` per row;
+- the whole bibliography, as one list.
+
+Headings (`#` to `####`) are put in front of the block that follows them; run-in theorem and proof titles become `**<title>** `; list item labels (`1.`, `-`) are put in front of the item. Math is taken from the `alttext` LaTeX: inline as `$…$`, display as `$$…$$`. `\lx@nobreakspace` becomes `~`, and a lone trailing backslash is dropped so that it cannot escape the closing `$`. A `$` in the paper's text becomes `\$`. Images become `![](<absolute url>)` before their caption. Footnotes become `(Footnote: …)` in place. The first block starts with the title and `<url>`. Bold and italic are not carried over.
+
 ## 9. Starter notebook `dialog.py`
 
 The starter notebook contains, in order:
 
-1. A cell with `import marimo as mo` and `from solveit import prompt`.
+1. A cell with `import marimo as mo` and `from solveit import annotate, load_paper, prompt`.
 2. A note `## 1. Understand the problem` with the text: *What is the unknown? What are the data? What is the condition? Draw a figure. Introduce notation. Restate the problem.* Then a prompt cell: `prompt("""Help me restate the problem.""")`.
 3. A note `## 2. Make a plan` with the text: *A related problem? A simpler or partial problem? Work backwards? An auxiliary element? Split into parts? Are all the data used?* Then a prompt cell with empty text.
 4. A note `## 3. Carry out the plan` with the text: *A few lines at a time. Check every output.* Then a prompt cell with empty text.
@@ -219,7 +252,7 @@ The README has these sections:
    uv sync
    uv run marimo edit dialog.py
    ```
-4. **Usage:** work through the four headings in order. After editing a prompt's text, re-run the cell, then click **Run**. Use **Add code** to turn suggested code into cells. Edit or delete answers to steer the assistant. `` $`var` `` sends a variable's value; `` &`fn` `` gives the assistant a function as a tool; `ai:hide` keeps a cell out of the context. Ask the assistant to change the page when you want it to edit cells.
+4. **Usage:** work through the four headings in order. After editing a prompt's text, re-run the cell, then click **Run**. Use **Add code** to turn suggested code into cells. Edit or delete answers to steer the assistant. `` $`var` `` sends a variable's value; `` &`fn` `` gives the assistant a function as a tool; `ai:hide` keeps a cell out of the context. Ask the assistant to change the page when you want it to edit cells. To read a paper: `load_paper("<arXiv link>")`, click **Load paper**, then put `annotate()` under any excerpt and click **Run**.
 5. **Export:** `uv run marimo export html dialog.py -o dialog.html` and `uv run marimo export md dialog.py -o dialog.md`.
 6. **Tests:** `uv run playwright install chromium`, then `uv run pytest`.
 
@@ -247,6 +280,18 @@ The README has these sections:
 18. The Run details block follows section 8.4: placement after the answer, collapsed, cells and characters sent, every tool call with its arguments and the first 200 characters of its result, the duration, and `Tool calls: none` or `Sent: nothing` when they apply.
 19. The Run details block is not in the context of a later prompt, and `read_cell`, `find_cells`, `check_render` and **Add code** ignore it. Tool results containing newlines, code fences, `</details>`, `$`, `"""` or a trailing backslash cannot break it.
 20. For answers ending in plain text, a newline, a backslash, `"""`, emphasis, dashes, a quote, a code block, display math or an ellipsis, written and then replaced, the answer cell holds exactly the answer and the Run details block, with nothing after it.
+21. `annotate()` and `prompt()` record their cell id, text and kind. Annotate cells are prompt cells for every other purpose (answer placement, Add code, an unparsable cell).
+22. An annotate cell's Run sends the annotation system prompt; a prompt cell's Run still sends the system prompt. Empty annotate text is sent as `Annotate the excerpt directly above.` Earlier annotate cells appear as in section 6.2.
+23. The annotation system prompt has the rules of section 7.7, shares the context, math and Pólya rules word for word, and has no "Never give a full solution". Both system prompts end with the definition of concise, and neither says only "Be concise."
+24. Excerpt cells follow sections 6.2 and 8.5, also in the form marimo saves (leading newline). A note that mentions the mark later in its text is still a note. `check_render` and `read_cell` accept excerpts.
+25. URL normalisation follows section 5.8 step 1, including the error case.
+26. A small LaTeXML page with every element kind of section 8.5, plus page chrome, gives exactly the expected blocks.
+27. The real page of arXiv 2606.24218v1 (saved in `tests/data`) gives: title and URL first; equation tags 1, 2, … in order (at least 40); one bibliography block with 15 entries, followed by the appendix; the run-in Definition 1; no chrome and no empty table line. Every block renders all its math (no `check_render` leftovers), and survives being written as an excerpt cell and read back.
+28. `load_paper()` returns the **Load paper** button and records the URL. `_start(…, "load")` runs the load task, and a click without a code-mode document relays the `load` action.
+29. A load inserts one excerpt cell per block directly below the load cell, in order, and runs each one.
+30. A second load of the same paper fetches and inserts nothing. It writes one status note, which later loads reuse.
+31. A failed download, a bad source or a page that is not LaTeXML writes a status note with the reason, and a later successful load removes it. The status note is never sent as context.
+32. A 404 is explained, other HTTP errors give their code, and the download sends `User-Agent: solveit` with a 30 s timeout.
 
 ### 12.2 Integration test (live kernel, fake agent)
 
@@ -270,6 +315,8 @@ The test does the following:
 7. Clicks **Add code**, and checks that a cell `x = 1` follows the answer cell.
 8. Calls `replace_in_cell` and `add_cell` against the live kernel, and checks the saved file.
 9. Runs `marimo export html` and `marimo export md`, and checks that both contain `fake answer`.
+10. Clicks **Run** and **Add code** of the second prompt cell with real browser clicks (no code-mode document, so the click is relayed through `marimo pair execute`).
+11. Serves the small LaTeXML page from `tests/data` on a local HTTP server, adds a `load_paper(<its url>)` cell and clicks **Load paper** in the browser. Checks that the 10 excerpt cells sit directly below it in order, in code mode and in the saved file with hidden code; that the live kernel classes them as excerpts and renders all their math (the only visible `$` is the escaped literal `$5`); that a second click adds only the status note; and that an `annotate()` cell under the first excerpt sends that excerpt, without its mark, as context and gets an answer with Run details directly below it. The local server is shut down after the test.
 
 ### 12.3 Live check
 

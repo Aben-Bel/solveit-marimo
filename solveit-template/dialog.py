@@ -7,8 +7,8 @@ app = marimo.App()
 @app.cell
 def _():
     import marimo as mo
-    from solveit import prompt
-    return mo, prompt
+    from solveit import annotate, load_paper, prompt
+    return annotate, load_paper, mo, prompt
 
 
 @app.cell

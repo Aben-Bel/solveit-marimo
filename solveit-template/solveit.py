@@ -1,13 +1,12 @@
-"""Pólya-style problem solving in marimo with Claude.
+"""Pólya-style problem solving and paper reading in marimo with Claude.
 
-`prompt(text)` renders Run / Add code buttons and remembers its cell id and text.
-Run starts a background task that writes `_thinking…_` into the answer cell
-directly below the prompt, rebuilds the context from every cell above the
-prompt (notes, code, outputs, earlier answers; `ai:hide` cells skipped), makes
-one `claude_agent_sdk.query` call and writes the result back as an editable
-`mo.md` cell, followed by a collapsed Run details block (cells and characters
-sent, tool calls, duration) that is never sent back to the agent.
-Add code copies fenced python blocks from the answer into cells.
+`prompt(text)` renders Run / Add code buttons; `annotate(text)` does the same but
+asks for a Petzold-style, line-by-line annotation of the excerpt above.
+Run writes `_thinking…_` below the prompt, rebuilds the context from every cell
+above it (`ai:hide` cells skipped), makes one `claude_agent_sdk.query` call and
+writes the result back as an editable `mo.md` cell with a collapsed Run details
+block that is never sent back. Add code copies python blocks into cells.
+`load_paper(url)` inserts an arXiv HTML paper as excerpt cells.
 Code mode (`marimo._code_mode`) needs the document context that marimo sets
 only for `marimo pair execute`, so browser clicks are relayed through it.
 The agent gets WebSearch/WebFetch, eight page tools and the user's &`fn` tools,
@@ -26,6 +25,10 @@ import re
 import sys
 import time
 import typing
+import urllib.error
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
 
 import marimo as mo
 from claude_agent_sdk import (
@@ -51,16 +54,45 @@ SYSTEM_PROMPT = (
     "Context is only the cells above the prompt. Cells below exist but are not sent, so never "
     "call something missing because it is not above.\n"
     "Both $...$ and \\(...\\) render in marimo. Never call either one wrong.\n"
-    "P\u00f3lya phases apply only when a \"## 1.\"\u2013\"## 4.\" heading is above the prompt. "
-    "Without one, answer directly in the same spirit. Never ask which phase the user is in.\n"
+    "Keep P\u00f3lya's method in mind as a way of thinking (understand the problem, make a plan, "
+    "carry it out, look back), not as steps to announce or headings to look for. "
+    "Never ask which phase the user is in.\n"
     "Never give a full solution unless asked. Never propose page edits unless asked. Ask at most "
-    "one clarifying question. Be concise."
+    "one clarifying question. Be concise: no filler, no repetition, short sentences. Concise is "
+    "not brief: never drop a step, definition or check to save space."
 )
+ANNOTATE_PROMPT = (
+    "Annotate the paper the way Petzold annotates Turing: line by line, nothing assumed.\n"
+    "Explain the excerpt directly above the prompt, in its order. Do not jump ahead in the paper.\n"
+    "Define every symbol and term the first time it appears, and say what it means here.\n"
+    "If the excerpt relies on background not yet on the page, give that background first, "
+    "briefly.\n"
+    "Show every step of every derivation. Never write \"it follows that\" without the step.\n"
+    "Where a claim can be checked with numbers, check it with a small example.\n"
+    "Point out errors, gaps or unstated assumptions in the paper.\n"
+    "Cells marked ## excerpt are text from the paper. A ## note may be the user's own writing or "
+    "pasted paper text; judge from its content. If the cell directly above the prompt is the "
+    "user's own writing, check it for mistakes and gaps instead of rewriting it.\n"
+    "End with one question the reader should now be able to answer.\n"
+    "Context is only the cells above the prompt. Cells below exist but are not sent, so never "
+    "call something missing because it is not above.\n"
+    "Both $...$ and \\(...\\) render in marimo. Never call either one wrong.\n"
+    "Keep P\u00f3lya's method in mind as a way of thinking (understand the problem, make a plan, "
+    "carry it out, look back), not as steps to announce or headings to look for. "
+    "Never ask which phase the user is in.\n"
+    "Never propose page edits unless asked. Be concise: no filler, no repetition, short "
+    "sentences. Concise is not brief: never drop a step, definition or check to save space."
+)
+ANNOTATE_DEFAULT = "Annotate the excerpt directly above."
+PROMPT_FUNCS = ("prompt", "annotate")
 DETAILS_OPEN = "<details><summary>Run details</summary>"
 DETAILS_RE = re.compile(r"\s*<details><summary>Run details</summary>.*?</details>", re.S)
 PREVIEW = 200
+PAPER_RE = re.compile(r"\s*<!-- paper: (\S+) -->\n?")
+STATUS = "<!-- load_paper ai:hide -->"
 
 _prompts = {}  # prompt cell id -> (text, run button, add-code button, notebook filename)
+_kinds = {}  # cell id -> "prompt", "annotate" or "paper" (load_paper; text is the url)
 _tasks = set()  # strong references to running background tasks
 
 
@@ -103,14 +135,35 @@ def _runtime():
     return runtime_context()
 
 
-def prompt(text=""):
-    """Record the calling cell's id and text, and return its Run and Add code buttons."""
+def _buttons(text, kind):
+    """Record the calling cell as a prompt of kind, and return its Run and Add code buttons."""
     rc = _runtime()
     cell_id = rc.cell_id
     run = mo.ui.button(value=0, label="Run", on_click=lambda v: _click(cell_id, "run", v))
     add = mo.ui.button(value=0, label="Add code", on_click=lambda v: _click(cell_id, "add", v))
     _prompts[cell_id] = (text, run, add, getattr(rc, "filename", None))
+    _kinds[cell_id] = kind
     return mo.hstack([run, add], justify="start")
+
+
+def prompt(text=""):
+    """Record the calling cell's id and text, and return its Run and Add code buttons."""
+    return _buttons(text, "prompt")
+
+
+def annotate(text=""):
+    """Like prompt, but ask for a line-by-line annotation of the excerpt above the cell."""
+    return _buttons(text, "annotate")
+
+
+def load_paper(url):
+    """Return a Load paper button that inserts the arXiv HTML paper at url below this cell."""
+    rc = _runtime()
+    cell_id = rc.cell_id
+    load = mo.ui.button(value=0, label="Load paper", on_click=lambda v: _click(cell_id, "load", v))
+    _prompts[cell_id] = (url, load, None, getattr(rc, "filename", None))
+    _kinds[cell_id] = "paper"
+    return load
 
 
 def _click(cell_id, action, value):
@@ -123,8 +176,9 @@ def _click(cell_id, action, value):
 
 
 def _start(cell_id, action):
-    """Start the Run or Add code task for the prompt in cell_id."""
-    return _spawn(run_prompt(cell_id) if action == "run" else add_code(cell_id))
+    """Start the Run, Add code or Load paper task for the cell cell_id."""
+    actions = {"run": run_prompt, "add": add_code, "load": insert_paper}
+    return _spawn(actions[action](cell_id))
 
 
 async def _cli(*args, stdin=""):
@@ -184,25 +238,33 @@ def _is_md(call):
 
 
 def _prompt_call(code):
-    """Return the `prompt(...)` call in code (True if unparsable but it calls prompt), or None."""
+    """Return the `prompt(...)`/`annotate(...)` call in code (True if unparsable), or None."""
     try:
         tree = ast.parse(code)
     except SyntaxError:
-        return True if re.search(r"(?<![\w.])prompt\(", code) else None
+        return True if re.search(r"(?<![\w.])(?:prompt|annotate)\(", code) else None
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
-                and node.func.id == "prompt":
+                and node.func.id in PROMPT_FUNCS:
             return node
     return None
 
 
+def _is_annotate(code):
+    """Tell whether a prompt cell's source calls annotate rather than prompt."""
+    call = _prompt_call(code)
+    if isinstance(call, ast.Call):
+        return call.func.id == "annotate"
+    return bool(re.search(r"(?<![\w.])annotate\(", code))
+
+
 def cell_kind(code):
-    """Classify a cell source as 'answer', 'note', 'prompt' or 'code'."""
+    """Classify a cell source as 'answer', 'excerpt', 'note', 'prompt' or 'code'."""
     if MARK in code:
         return "answer"
     call = _parse_call(code)
     if call is not None and _is_md(call):
-        return "note"
+        return "excerpt" if PAPER_RE.match(_first_arg(code, call)) else "note"
     if _prompt_call(code) is not None:
         return "prompt"
     return "code"
@@ -214,9 +276,11 @@ def strip_details(text):
 
 
 def note_text(code):
-    """Return the markdown text of a note, or of an answer without its mark and Run details."""
+    """Return the markdown text of a note, excerpt or answer, without marks or Run details."""
     call = _parse_call(code)
     text = _first_arg(code, call) if call is not None else code
+    if PAPER_RE.match(text):
+        return PAPER_RE.sub("", text, count=1)
     if MARK not in text:
         return text
     return strip_details(text.replace(MARK + "\n", "", 1).replace(MARK, "", 1))
@@ -252,8 +316,10 @@ def _output_text(cell):
 def describe(cell):
     """Represent one cell for the agent's context."""
     kind = cell_kind(cell.code)
-    if kind in ("answer", "note"):
+    if kind in ("answer", "excerpt", "note"):
         return f"## {kind}\n{note_text(cell.code)}"
+    if kind == "prompt" and _is_annotate(cell.code):
+        return f"## annotate\n{prompt_text(cell.code) or ANNOTATE_DEFAULT}"
     if kind == "prompt":
         return f"## prompt\n{prompt_text(cell.code)}"
     return _cut(f"## code\n{cell.code}\n## output\n{_output_text(cell)}")
@@ -279,9 +345,11 @@ def context_cells(ctx, cell_id):
     raise ValueError(f"prompt cell {cell_id} is not on the page")
 
 
-def build_context(ctx, cell_id, text):
+def build_context(ctx, cell_id, text, kind="prompt"):
     """Build the agent's context: every visible cell above cell_id, then the current prompt."""
     parts = [describe(cell) for cell in context_cells(ctx, cell_id)]
+    if kind == "annotate" and not text.strip():
+        text = ANNOTATE_DEFAULT
     parts.append("## current prompt\n" + inject(text, ctx.globals))
     return "\n\n".join(parts)
 
@@ -404,11 +472,12 @@ async def run_prompt(cell_id):
     try:
         await write_answer(cell_id, THINKING)
         ctx = _context()
-        text = _prompts[cell_id][0]
-        context = build_context(ctx, cell_id, text)
+        text, kind = _prompts[cell_id][0], _kinds.get(cell_id, "prompt")
+        context = build_context(ctx, cell_id, text, kind)
         tools = user_tools(text, ctx.globals)
         sent = (len(context_cells(ctx, cell_id)), len(context))
-        answer = await ask(context, tools, calls)
+        system = ANNOTATE_PROMPT if kind == "annotate" else SYSTEM_PROMPT
+        answer = await ask(context, tools, calls, system)
     except Exception as e:
         answer = f"**Error:** {e}"
     details = run_details(sent, calls, time.monotonic() - start)
@@ -432,6 +501,303 @@ async def add_code(cell_id):
         after = cells[i + 1].id
         for code in code_blocks(note_text(cells[i + 1].code)):
             after = ctx.create_cell(code, after=after, hide_code=False)
+
+
+# ---------------------------------------------------------------- load_paper
+
+
+def arxiv_url(source):
+    """Return the arXiv HTML URL for an arXiv id or abs/pdf/html link; other URLs unchanged."""
+    s = str(source).strip()
+    m = re.fullmatch(r"(?:https?://)?(?:www\.|export\.)?arxiv\.org/(?:abs|pdf|html)/"
+                     r"([^\s?#]+?)(?:\.pdf)?/?", s)
+    if m:
+        return f"https://arxiv.org/html/{m.group(1)}"
+    if re.fullmatch(r"\d{4}\.\d{4,5}(?:v\d+)?", s):
+        return f"https://arxiv.org/html/{s}"
+    if re.match(r"https?://\S+$", s):
+        return s
+    raise ValueError(f"not an arXiv id or URL: {s!r}")
+
+
+def _fetch(url):
+    """Download url; return (final url, page text)."""
+    req = urllib.request.Request(url, headers={"User-Agent": "solveit"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.geturl(), r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise ValueError(f"{url} was not found (HTTP 404). arXiv has HTML only for papers "
+                             "it could convert; check the paper's page for an HTML link") from e
+        raise ValueError(f"{url}: HTTP {e.code} {e.reason}") from e
+
+
+_SKIP_TAGS = {"script", "style", "nav", "header", "footer", "head", "button"}
+_SKIP_CLASSES = {"ltx_authors", "ltx_page_navbar", "ltx_TOC", "ltx_dates", "ltx_page_footer",
+                 "ltx_page_header", "ltx_note_mark", "ltx_tag_note"}
+_VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source",
+         "track", "wbr"}
+_ROW = "\x1e"  # ends a table row inside a paragraph buffer
+_HEADING = {"h1": "#", "h2": "##", "h3": "###", "h4": "####", "h5": "####", "h6": "###"}
+
+
+def _squash(text):
+    """Collapse runs of whitespace to one space and strip the ends."""
+    return re.sub(r"\s+", " ", text).strip()
+
+
+class _PaperParser(HTMLParser):
+    """Turn arXiv (LaTeXML) HTML into markdown blocks: one per paragraph, equation, figure."""
+
+    def __init__(self, base):
+        """Start an empty parse; base resolves relative image links."""
+        super().__init__(convert_charrefs=True)
+        self.base, self.blocks, self.prefix = base, [], ""
+        self.stack = []        # (tag, roles) of open elements
+        self.skip = 0          # > 0 inside skipped elements and math
+        self.buf = None        # parts of the paragraph or caption being read
+        self.head = None       # [markup, parts] of the heading being read
+        self.eq = None         # rows [{"math": [...], "tag": [...]}] of the equation being read
+        self.eq_tag = False    # inside an equation number
+        self.item_tag = None   # parts of a list item's label
+        self.bib = None        # entries (lists of parts) of the bibliography
+        self.figs = []         # image urls of each open figure
+        self.doc = 0           # > 0 inside the paper (<article class="ltx_document">)
+
+    def emit(self, text):
+        """Add one block, prefixed with any pending headings or labels."""
+        text = (self.prefix + text).strip()
+        self.prefix = ""
+        if text:
+            self.blocks.append(text)
+
+    def math(self, attrs):
+        """Place one math element's LaTeX where the reader currently is."""
+        latex = _squash(re.sub(r"\\lx@nobreakspace\s*", "~", attrs.get("alttext") or ""))
+        if (len(latex) - len(latex.rstrip("\\"))) % 2:
+            latex = latex[:-1].rstrip()  # a trailing control space "\ " would escape the closing $
+        if self.eq is not None:
+            if not self.eq:
+                self.eq.append({"math": [], "tag": []})
+            self.eq[-1]["math"].append(latex)
+            return
+        text = f"$${latex}$$" if attrs.get("display") == "block" else f"${latex}$"
+        if self.head is not None:
+            self.head[1].append(text)
+        elif self.bib is not None:
+            if self.bib:
+                self.bib[-1].append(text)
+        elif self.buf is not None:
+            self.buf.append(text)
+
+    def handle_starttag(self, tag, attrs):
+        """Open an element and start whatever it begins (paragraph, heading, equation...)."""
+        attrs = dict(attrs)
+        cls = set((attrs.get("class") or "").split())
+        roles = set()
+        if tag == "article" and "ltx_document" in cls:
+            self.doc += 1
+            roles.add("doc")
+        elif self.skip or tag in _SKIP_TAGS or cls & _SKIP_CLASSES:
+            roles.add("skip")
+        elif tag == "math":
+            self.math(attrs)
+            roles.add("skip")
+        elif tag == "table" and cls & {"ltx_equation", "ltx_equationgroup"}:
+            if self.eq is None:
+                self.eq = []
+                roles.add("eq")
+        elif self.eq is not None:
+            if tag == "tr":
+                self.eq.append({"math": [], "tag": []})
+            elif "ltx_tag_equation" in cls:
+                self.eq_tag = True
+                roles.add("eq_tag")
+        elif tag in _HEADING and "ltx_title" in cls:
+            runin = "ltx_runin" in cls
+            self.head = ["**" if runin else _HEADING[tag], []]
+            roles.add("head")
+        elif tag == "section" and "ltx_bibliography" in cls:
+            self.bib = []
+            roles.add("bib")
+        elif self.bib is not None:
+            if tag == "li":
+                self.bib.append([])
+            elif "ltx_bibblock" in cls and self.bib:
+                self.bib[-1].append(" ")
+        elif "ltx_tag_item" in cls:
+            self.item_tag = []
+            roles.add("item_tag")
+        elif tag == "figure":
+            self.figs.append([])
+            roles.add("fig")
+        elif tag in ("img", "object") and self.figs:
+            src = attrs.get("src") or attrs.get("data")
+            if src:
+                self.figs[-1].append(urllib.parse.urljoin(self.base, src))
+        elif tag in ("p", "figcaption") and self.buf is None:
+            self.buf = []
+            roles.add("caption" if tag == "figcaption" else "p")
+        elif tag == "table" and "ltx_tabular" in cls and self.buf is None:
+            self.buf = []
+            roles.add("p")
+        elif "ltx_note_content" in cls and self.buf is not None:
+            self.buf.append(" (Footnote: ")
+            roles.add("note")
+        elif tag == "br" and self.buf is not None:
+            self.buf.append(" ")
+        if tag in _VOID:
+            return
+        if "skip" in roles:
+            self.skip += 1
+        self.stack.append((tag, roles))
+
+    def handle_endtag(self, tag):
+        """Close tag (and anything left open inside it)."""
+        if not any(t == tag for t, _ in self.stack):
+            return
+        while self.stack:
+            t, roles = self.stack.pop()
+            self.finish(t, roles)
+            if t == tag:
+                return
+
+    def finish(self, tag, roles):
+        """Finish whatever the closing element started."""
+        if "skip" in roles:
+            self.skip -= 1
+        if "doc" in roles:
+            self.doc -= 1
+        if "eq_tag" in roles:
+            self.eq_tag = False
+        if "eq" in roles:
+            lines = []
+            for row in self.eq:
+                if any(row["math"]):
+                    num = _squash("".join(row["tag"])).strip("()")
+                    tag_tex = f" \\tag{{{num}}}" if num else ""
+                    lines.append(f"$${' '.join(row['math'])}{tag_tex}$$")
+            self.eq = None
+            self.emit("\n\n".join(lines))
+        if "head" in roles:
+            markup, parts = self.head
+            self.head = None
+            text = _squash("".join(parts))
+            if text and markup == "**":
+                self.prefix += f"**{text}** "
+            elif text:
+                self.prefix += f"{markup} {text}\n\n"
+        if "item_tag" in roles:
+            label = _squash("".join(self.item_tag))
+            self.item_tag = None
+            self.prefix += "- " if label in ("•", "∙", "-", "") else f"{label} "
+        if "bib" in roles:
+            entries = [_squash("".join(e)) for e in self.bib]
+            self.bib = None
+            self.emit("\n".join(f"- {e}" for e in entries if e))
+        if "note" in roles and self.buf is not None:
+            self.buf.append(") ")
+        if tag in ("td", "th") and self.buf is not None and not self.eq:
+            self.buf.append(" | ")
+        if tag == "tr" and self.buf is not None and self.eq is None:
+            self.buf.append(_ROW)
+        if "p" in roles:
+            text, self.buf = "".join(self.buf), None
+            lines = [_squash(line) for line in text.split(_ROW)]
+            self.emit("\n".join(line for line in lines if line.strip("| ")))
+        if "caption" in roles:
+            text, self.buf = _squash("".join(self.buf)), None
+            images = self.figs[-1] if self.figs else []
+            pics = "\n\n".join(f"![]({u})" for u in images)
+            if self.figs:
+                self.figs[-1] = []
+            self.emit(f"{pics}\n\n*{text}*" if pics else f"*{text}*")
+        if "fig" in roles:
+            self.figs.pop()
+
+    def handle_data(self, data):
+        """Route text to the heading, label, equation number, bibliography or paragraph."""
+        if self.skip or not self.doc:
+            return
+        if self.eq is not None:
+            if self.eq_tag and self.eq:
+                self.eq[-1]["tag"].append(data)
+            return
+        data = data.replace("$", r"\$")
+        if self.head is not None:
+            self.head[1].append(data)
+        elif self.item_tag is not None:
+            self.item_tag.append(data)
+        elif self.bib is not None:
+            if self.bib:
+                self.bib[-1].append(data)
+        elif self.buf is not None:
+            self.buf.append(data)
+
+
+def paper_blocks(page, url):
+    """Split an arXiv HTML page into markdown blocks: paragraphs, equations, figures, references."""
+    if "ltx_" not in page:
+        raise ValueError(f"{url} is not an arXiv HTML (LaTeXML) page")
+    parser = _PaperParser(url)
+    parser.feed(page)
+    parser.close()
+    for tag, roles in reversed(parser.stack):
+        parser.finish(tag, roles)
+    parser.emit("")
+    if not parser.blocks:
+        raise ValueError(f"no paper text found at {url}")
+    title = parser.blocks[0]
+    if title.startswith("# "):
+        first_line, _, rest = title.partition("\n\n")
+        parser.blocks[0] = f"{first_line}\n\n<{url}>" + (f"\n\n{rest}" if rest else "")
+    return parser.blocks
+
+
+def excerpt_source(url, text):
+    """Return the source of an excerpt cell holding text from the paper at url."""
+    return md_source(f"<!-- paper: {url} -->\n{text}")
+
+
+async def _paper_status(cell_id, text):
+    """Write a status note (hidden from the agent) directly below the load_paper cell."""
+    async with _edit() as ctx:
+        cells = _cells(ctx)
+        i = _index(cells, cell_id)
+        below = cells[i + 1] if i + 1 < len(cells) else None
+        source = md_source(f"{STATUS}\n{text}")
+        if below is not None and STATUS in below.code:
+            ctx.edit_cell(below.id, code=source)
+            target = below.id
+        else:
+            target = ctx.create_cell(source, after=cell_id, hide_code=True)
+        ctx.run_cell(target)
+
+
+async def insert_paper(cell_id):
+    """Fetch the paper of the load_paper cell cell_id and insert its excerpts below it."""
+    try:
+        url = arxiv_url(_prompts[cell_id][0])
+        mark = f"<!-- paper: {url} -->"
+        loaded = sum(mark in c.code for c in _cells(_context()))
+        if loaded:
+            raise ValueError(f"this paper is already on the page ({loaded} excerpt cells). "
+                             "Delete them to load it again")
+        base, page = await asyncio.to_thread(_fetch, url)
+        blocks = paper_blocks(page, base)
+    except Exception as e:
+        await _paper_status(cell_id, f"**load_paper failed:** {e}")
+        return
+    async with _edit() as ctx:
+        cells = _cells(ctx)
+        i = _index(cells, cell_id)
+        if i + 1 < len(cells) and STATUS in cells[i + 1].code:
+            ctx.delete_cell(cells[i + 1].id)
+        after = cell_id
+        for text in blocks:
+            after = ctx.create_cell(excerpt_source(url, text), after=after, hide_code=True)
+            ctx.run_cell(after)
 
 
 # ---------------------------------------------------------------- page tools
@@ -528,7 +894,7 @@ def check_render(indices: list[int]) -> str:
     cells, lines = _cells(_context()), []
     for i in indices:
         code = cells[i].code
-        if cell_kind(code) not in ("note", "answer"):
+        if cell_kind(code) not in ("note", "excerpt", "answer"):
             lines.append(f"{i}: not a note")
             continue
         count, leftovers = render_report(note_text(code))
@@ -581,14 +947,14 @@ def page_tool(name):
     return tool(name, inspect.getdoc(fn), schema)(handler)
 
 
-def agent_options(user_fns):
+def agent_options(user_fns, system_prompt=SYSTEM_PROMPT):
     """Build the agent options: system prompt, built-in tools, page and user tool servers."""
     servers = {"page": create_sdk_mcp_server(name="page", tools=[page_tool(n) for n in PAGE_TOOLS])}
     allowed = BUILTIN_TOOLS + [f"mcp__page__{n}" for n in PAGE_TOOLS]
     if user_fns:
         servers["user"] = create_sdk_mcp_server(name="user", tools=user_fns)
         allowed += [f"mcp__user__{t.name}" for t in user_fns]
-    return ClaudeAgentOptions(system_prompt=SYSTEM_PROMPT, tools=list(BUILTIN_TOOLS),
+    return ClaudeAgentOptions(system_prompt=system_prompt, tools=list(BUILTIN_TOOLS),
                               mcp_servers=servers, allowed_tools=allowed)
 
 
@@ -607,14 +973,15 @@ def _tool_name(name):
     return re.sub(r"^mcp__[^_]+__", "", name)
 
 
-async def ask(context, user_fns=(), calls=None):
+async def ask(context, user_fns=(), calls=None, system_prompt=SYSTEM_PROMPT):
     """Send context to Claude in a new session; return the result and append its tool calls."""
     calls = [] if calls is None else calls
     if os.environ.get("SOLVEIT_FAKE_AGENT") == "1":
         return FAKE_ANSWER
     os.environ.pop("ANTHROPIC_API_KEY", None)  # the SDK passes os.environ on; use the login
     answer, pending = "", {}
-    async for message in query(prompt=context, options=agent_options(list(user_fns))):
+    options = agent_options(list(user_fns), system_prompt)
+    async for message in query(prompt=context, options=options):
         if isinstance(message, AssistantMessage):
             for block in message.content:
                 if isinstance(block, ToolUseBlock):

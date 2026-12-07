@@ -7,7 +7,10 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import urllib.request
 from pathlib import Path
 
@@ -234,3 +237,100 @@ def test_browser_click_relays_through_pair(notebook):
         i = [cid for cid, _ in cells].index(second)
         return i + 2 < len(cells) and cells[i + 2][1].strip() == "x = 1"
     wait_for(code_after_answer, timeout=90, what="code cell from browser Add code click")
+
+
+@pytest.fixture
+def paper_server():
+    """Serve tests/data over HTTP on localhost, and shut it down after the test."""
+    handler = partial(SimpleHTTPRequestHandler, directory=str(ROOT / "tests" / "data"))
+    handler.log_message = lambda *a: None
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+
+
+def test_load_paper_and_annotate_live(notebook, paper_server):
+    """Browser click on Load paper inserts excerpt cells; annotate() answers below an excerpt."""
+    nb = notebook
+    url = f"{paper_server}/small_paper.html"
+    # the browser test's Add code left a second cell defining x (`x = 1` next to `x = 2`);
+    # marimo reports that clash on every later run, so remove it first
+    nb.execute("import marimo._code_mode as cm\n"
+               "async with cm.get_context() as ctx:\n"
+               "    for c in list(ctx.cells.values()):\n"
+               "        if c.code.strip() == 'x = 1':\n"
+               "            ctx.delete_cell(c.id)\n")
+    last = nb.cells()[-1][0]
+    nb.execute("import marimo._code_mode as cm\n"
+               "async with cm.get_context() as ctx:\n"
+               f"    cid = ctx.create_cell({f'load_paper({url!r})'!r}, after={last!r}, "
+               "hide_code=False)\n"
+               "    ctx.run_cell(cid)\n")
+    cells = nb.cells()
+    loader = next(cid for cid, code in cells if code.startswith("load_paper("))
+    page = nb.page
+    page.reload()
+    page.wait_for_load_state("networkidle")
+    page.get_by_role("button", name="Load paper", exact=True).click(timeout=30000)
+
+    mark = f"<!-- paper: {url} -->"
+
+    def excerpts():
+        cells = nb.cells()
+        found = [(cid, code) for cid, code in cells if mark in code]
+        return len(found) == 10 and found
+    found = wait_for(excerpts, timeout=90, what="excerpt cells from browser click")
+    wait_for(nb.idle, what="load task to finish")
+    cells = nb.cells()
+    ids = [cid for cid, _ in cells]
+    i = ids.index(loader)
+    assert [cid for cid, _ in found] == ids[i + 1:i + 11]       # directly below, in order
+    assert "# A Small Paper" in found[0][1] and "\\tag{1}" in found[2][1]
+
+    def saved_excerpts():
+        text = nb.path.read_text()
+        return text.count(mark) == 10 and text
+    saved = wait_for(saved_excerpts, what="excerpts in saved file")
+    assert saved.count("@app.cell(hide_code=True)") >= 10
+
+    # every excerpt renders its math in the live kernel, and is classed as an excerpt
+    out = nb.execute("import solveit, marimo._code_mode as cm\n"
+                     "cells = list(cm.get_context().cells.values())\n"
+                     f"idx = [k for k, c in enumerate(cells) if {mark!r} in c.code]\n"
+                     "print('KINDS', {solveit.cell_kind(cells[k].code) for k in idx})\n"
+                     "print('RENDER', solveit.check_render(idx))\n")
+    assert "KINDS {'excerpt'}" in out
+    # the only visible "$" is the escaped literal "$5" in the abstract, shown as text
+    leftovers = re.findall(r"not rendered: (\[.*?\])", out)
+    assert leftovers == ["['ices that cost $5.']"], out
+
+    # a second click does not duplicate the paper
+    nb.click(loader, "run")       # index 1 of _prompts is the Load paper button
+    cells = nb.cells()
+    assert sum(mark in code for _, code in cells) == 10
+    assert "already on the page" in cells[[c for c, _ in cells].index(loader) + 1][1]
+
+    # annotate() below the first excerpt: excerpt in context, answer below with Run details
+    first = found[0][0]
+    nb.execute("import marimo._code_mode as cm\n"
+               "async with cm.get_context() as ctx:\n"
+               f"    cid = ctx.create_cell('annotate()', after={first!r}, hide_code=False)\n"
+               "    ctx.run_cell(cid)\n")
+    cells = nb.cells()
+    ann = next(cid for cid, code in cells if code.strip() == "annotate()")
+    out = nb.execute("import solveit, marimo._code_mode as cm\n"
+                     f"ctx = solveit.build_context(cm.get_context(), {ann!r}, '', 'annotate')\n"
+                     "print('TAIL', repr(ctx[-200:]))\n"
+                     "print('HAS', '## excerpt\\n# A Small Paper' in ctx, '<!-- paper' in ctx)\n")
+    assert "HAS True False" in out, out
+    nb.click(ann, "run")
+
+    def answer_below_annotate():
+        cells = nb.cells()
+        j = [cid for cid, _ in cells].index(ann)
+        return "fake answer" in cells[j + 1][1] and cells[j + 1][1]
+    answer = wait_for(answer_below_annotate, what="annotate answer")
+    assert "<!-- ai:answer -->" in answer and "Run details" in answer

@@ -69,7 +69,7 @@ async def test_run_writes_thinking_then_answer(page, agent, monkeypatch):
     seen = []
     real_ask = solveit.ask
 
-    async def spy(context, user_fns=(), calls=None):
+    async def spy(context, user_fns=(), calls=None, system_prompt=None):
         seen.append(md_value(page.cells[page.index(p.id) + 1].code))
         return await real_ask(context, user_fns, calls)
 
@@ -312,7 +312,7 @@ def test_answer_source_is_valid_python(text):
 async def test_error_written_when_agent_fails(page, monkeypatch):
     p = add_prompt(page, "go")
 
-    async def broken(context, user_fns=(), calls=None):
+    async def broken(context, user_fns=(), calls=None, system_prompt=None):
         raise RuntimeError("no login")
 
     monkeypatch.setattr(solveit, "ask", broken)
@@ -538,10 +538,12 @@ SYSTEM_RULES = [
     "Context is only the cells above the prompt. Cells below exist but are not sent, so never "
     "call something missing because it is not above.",
     "Both $...$ and \\(...\\) render in marimo. Never call either one wrong.",
-    'Pólya phases apply only when a "## 1."–"## 4." heading is above the prompt. Without one, '
-    "answer directly in the same spirit. Never ask which phase the user is in.",
+    "Keep Pólya's method in mind as a way of thinking (understand the problem, make a plan, "
+    "carry it out, look back), not as steps to announce or headings to look for. "
+    "Never ask which phase the user is in.",
     "Never give a full solution unless asked. Never propose page edits unless asked. Ask at most "
-    "one clarifying question. Be concise.",
+    "one clarifying question. Be concise: no filler, no repetition, short sentences. Concise is "
+    "not brief: never drop a step, definition or check to save space.",
 ]
 
 
@@ -551,7 +553,7 @@ def test_system_prompt_is_exactly_the_five_rules():
 
 def test_system_prompt_drops_old_rules():
     old = ["Find the nearest heading", "act for that phase", "write inline math as `$...$`",
-           "Change cells only when", "call `check_render`"]
+           "Change cells only when", "call `check_render`", "## 1.", "heading is above the prompt"]
     for phrase in old:
         assert phrase not in solveit.SYSTEM_PROMPT
 
