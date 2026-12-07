@@ -36,7 +36,7 @@ async def test_prompt_call_does_not_call_agent(page, agent, running_cell):
     await asyncio.sleep(0)
     assert agent.calls == []
     assert not solveit._tasks
-    text, run, add, filename = solveit._prompts["prompt-cell"]
+    text, run, add, filename, hide = solveit._prompts["prompt-cell"]
     assert text == "Help me restate the problem."
     assert "Run" in run.text and "Add code" in add.text
     assert "Run" in out.text and "Add code" in out.text
@@ -69,13 +69,13 @@ async def test_run_writes_thinking_then_answer(page, agent, monkeypatch):
     seen = []
     real_ask = solveit.ask
 
-    async def spy(context, user_fns=(), calls=None, system_prompt=None):
+    async def spy(context, user_fns=(), calls=None, system_prompt=None, progress=None):
         seen.append(md_value(page.cells[page.index(p.id) + 1].code))
         return await real_ask(context, user_fns, calls)
 
     monkeypatch.setattr(solveit, "ask", spy)
     await solveit.run_prompt(p.id)
-    assert seen == [solveit.MARK + "\n_thinking…_"]
+    assert seen == [solveit.MARK + "\n_thinking… 0 s_"]
     assert solveit.note_text(page.cells[1].code) == "the answer"
     assert page.cells[1].id in page.ran
 
@@ -312,7 +312,7 @@ def test_answer_source_is_valid_python(text):
 async def test_error_written_when_agent_fails(page, monkeypatch):
     p = add_prompt(page, "go")
 
-    async def broken(context, user_fns=(), calls=None, system_prompt=None):
+    async def broken(context, user_fns=(), calls=None, system_prompt=None, progress=None):
         raise RuntimeError("no login")
 
     monkeypatch.setattr(solveit, "ask", broken)
@@ -352,11 +352,12 @@ async def test_add_code(page, agent):
     assert page.ran == ran          # new cells are not run
 
 
-async def test_add_code_without_answer_does_nothing(page):
+async def test_add_code_with_code_does_not_call_the_agent(page, agent):
     p = add_prompt(page, "go")
-    page.cells.append(FakeCell("tail = 0"))
+    agent.answer = ANSWER_WITH_CODE
+    await solveit.run_prompt(p.id)
     await solveit.add_code(p.id)
-    assert len(page.cells) == 2
+    assert len(agent.calls) == 1                                     # only the Run
 
 
 def test_code_blocks():
@@ -541,19 +542,29 @@ SYSTEM_RULES = [
     "Keep Pólya's method in mind as a way of thinking (understand the problem, make a plan, "
     "carry it out, look back), not as steps to announce or headings to look for. "
     "Never ask which phase the user is in.",
-    "Never give a full solution unless asked. Never propose page edits unless asked. Ask at most "
-    "one clarifying question. Be concise: no filler, no repetition, short sentences. Concise is "
-    "not brief: never drop a step, definition or check to save space.",
+    "The user learns by doing it themselves, in small steps. Give the smallest useful next step "
+    "(one idea, one question, or a few lines of code), then stop so the user can take it. If the "
+    "prompt asks several things, say so and answer the first; if it asks for a whole solution, "
+    "program or notebook, say in one sentence that it would take the work away from the user and "
+    "give the first step instead, unless the user has said they want the whole thing and why.",
+    "Be candid. If the request is too broad, the plan has a flaw, or the user's reasoning or note "
+    "is wrong, say so first, with the reason. Never open by agreeing or praising. When the user "
+    "pushes back, check the argument: concede only the part that is correct and name it; if the "
+    "user is wrong, say why.",
+    "Never propose page edits unless asked. Ask at most one clarifying question.",
+    "Write plain, connected prose: no filler, no repetition, no long sentences and no clipped "
+    "fragments. Concise is not brief: never drop a step, definition or check to save space.",
 ]
 
 
-def test_system_prompt_is_exactly_the_five_rules():
+def test_system_prompt_is_exactly_the_rules():
     assert solveit.SYSTEM_PROMPT == "\n".join(SYSTEM_RULES)
 
 
 def test_system_prompt_drops_old_rules():
     old = ["Find the nearest heading", "act for that phase", "write inline math as `$...$`",
-           "Change cells only when", "call `check_render`", "## 1.", "heading is above the prompt"]
+           "Change cells only when", "call `check_render`", "## 1.", "heading is above the prompt",
+           "Never give a full solution unless asked", "short sentences", "Be concise"]
     for phrase in old:
         assert phrase not in solveit.SYSTEM_PROMPT
 

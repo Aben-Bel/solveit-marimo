@@ -75,7 +75,7 @@ class Notebook:
         return "TASKS 0" in out
 
     def click(self, prompt_id, which, value=1):
-        index = {"run": 1, "add": 2}[which]
+        index = {"run": 1, "add": 2, "hide": 4}[which]
         self.execute(
             "import marimo._code_mode as cm, solveit\n"
             "async with cm.get_context() as ctx:\n"
@@ -154,9 +154,14 @@ def test_live_kernel_flow(notebook):
     i = [cid for cid, _ in cells].index(prompt_id)
     assert "<!-- ai:answer -->" in cells[i + 1][1]
     # Run details come last, collapsed, with nothing after them (guard for stray trailing text)
-    assert re.search(r'<details><summary>Run details</summary><ul><li>Sent: 2 cells, \d+ characters'
-                     r'</li><li>Tool calls: none</li><li>Duration: \d+\.\d s</li></ul></details>"""\)$',
-                     cells[i + 1][1].rstrip()), cells[i + 1][1]
+    m = re.search(r'<details><summary>Run details</summary><ul><li>Sent: 2 cells, \d+ characters'
+                  r'</li><li>Exact text sent: (__marimo__/solveit/sent-\w+\.md)</li>'
+                  r'<li>Tool calls: none</li><li>Duration: \d+\.\d s</li></ul></details>"""\)$',
+                  cells[i + 1][1].rstrip())
+    assert m, cells[i + 1][1]
+    sent = (nb.folder / m.group(1)).read_text()                 # the exact request, on disk
+    assert sent.startswith("# System prompt\n\nAnswer the latest prompt directly.")
+    assert sent.rstrip().endswith("## current prompt\nHelp me restate the problem.")
 
     def file_answer_below():
         saved = saved_cells(nb.path)
@@ -334,3 +339,61 @@ def test_load_paper_and_annotate_live(notebook, paper_server):
         return "fake answer" in cells[j + 1][1] and cells[j + 1][1]
     answer = wait_for(answer_below_annotate, what="annotate answer")
     assert "<!-- ai:answer -->" in answer and "Run details" in answer
+
+
+def test_add_code_without_answer_live(notebook):
+    """Browser click on Add code with no answer adds no code, only a message saying why."""
+    nb = notebook
+    last = nb.cells()[-1][0]
+    nb.execute("import marimo._code_mode as cm\n"
+               "async with cm.get_context() as ctx:\n"
+               f"    cid = ctx.create_cell('prompt(\"\"\"write code\"\"\")', after={last!r}, "
+               "hide_code=False)\n"
+               "    ctx.run_cell(cid)\n")
+    cells = nb.cells()
+    pid = next(cid for cid, code in cells if "write code" in code)
+    page = nb.page
+    page.reload()
+    page.wait_for_load_state("networkidle")
+    page.get_by_role("button", name="Add code", exact=True).last.click(timeout=30000)
+
+    def message_below():
+        cells = nb.cells()
+        i = [cid for cid, _ in cells].index(pid)
+        return (i + 1 < len(cells) and "<!-- add_code ai:hide -->" in cells[i + 1][1]
+                and cells)
+    cells = wait_for(message_below, timeout=90, what="Add code message")
+    wait_for(nb.idle, what="add task to finish")
+    i = [cid for cid, _ in cells].index(pid)
+    assert "There is no answer yet" in cells[i + 1][1]
+    assert i + 2 == len(cells)                                    # no code cell was added
+
+
+def test_hide_from_claude_live(notebook):
+    """Browser click on Hide from Claude marks the prompt and answer; a second click undoes it."""
+    nb = notebook
+    cells = nb.cells()
+    pid = next(cid for cid, code in cells if code.strip() == PROMPT1)
+    before = dict(cells)
+    i = [cid for cid, _ in cells].index(pid)
+    aid = cells[i + 1][0]
+    page = nb.page
+    page.reload()
+    page.wait_for_load_state("networkidle")
+    page.get_by_role("button", name="Hide from Claude", exact=True).first.click(timeout=30000)
+
+    def hidden():
+        cells = dict(nb.cells())
+        return (cells[pid].startswith("# ai:hide\n")
+                and "<!-- ai:hide --> _hidden from Claude_" in cells[aid] and cells)
+    wait_for(hidden, timeout=90, what="prompt and answer hidden")
+    wait_for(nb.idle, what="hide task to finish")
+    page.get_by_role("button", name="Show to Claude", exact=True).first.wait_for(timeout=30000)
+    out = nb.execute("import solveit, marimo._code_mode as cm\n"
+                     f"print('IN', 'Help me restate' in solveit.build_context(cm.get_context(), "
+                     f"{nb.cells()[-1][0]!r}, 'x'))\n")
+    assert "IN False" in out                                      # not in a later prompt's context
+    page.get_by_role("button", name="Show to Claude", exact=True).first.click(timeout=30000)
+    wait_for(lambda: dict(nb.cells())[pid] == before[pid] and dict(nb.cells())[aid] == before[aid],
+             timeout=90, what="prompt and answer shown again")
+    wait_for(nb.idle, what="show task to finish")

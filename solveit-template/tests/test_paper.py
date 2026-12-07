@@ -41,7 +41,7 @@ def running_cell(monkeypatch):
 def test_annotate_and_prompt_register_their_kind(running_cell):
     solveit.annotate("why?")
     assert solveit._kinds["the-cell"] == "annotate"
-    text, run, add, filename = solveit._prompts["the-cell"]
+    text, run, add, filename, hide = solveit._prompts["the-cell"]
     assert (text, run.value, add.value, filename) == ("why?", 0, 0, "/tmp/dialog.py")
     solveit.prompt("hi")
     assert solveit._kinds["the-cell"] == "prompt"
@@ -101,8 +101,8 @@ def test_earlier_annotate_cells_are_described():
 
 # 23. the two system prompts ------------------------------------------------------------------
 
-CONCISE = ("Be concise: no filler, no repetition, short sentences. Concise is not brief: never "
-           "drop a step, definition or check to save space.")
+STYLE = ("Write plain, connected prose: no filler, no repetition, no long sentences and no clipped "
+         "fragments. Concise is not brief: never drop a step, definition or check to save space.")
 
 
 def test_annotate_prompt_rules():
@@ -120,15 +120,19 @@ def test_annotate_prompt_rules():
                    "End with one question the reader should now be able to answer."]:
         assert phrase in solveit.ANNOTATE_PROMPT, phrase
     assert "Never give a full solution" not in solveit.ANNOTATE_PROMPT
-    shared = solveit.SYSTEM_PROMPT.split("\n")[1:4]   # context, math and Pólya rules
+    system = solveit.SYSTEM_PROMPT.split("\n")
+    shared = system[1:4] + [system[5]]          # context, math, Pólya and candor rules
     for line in shared:
         assert line in rules
+    assert "smallest useful next step" not in solveit.ANNOTATE_PROMPT   # annotation is the full step
 
 
-def test_concise_is_defined_in_both_prompts():
-    assert solveit.SYSTEM_PROMPT.endswith(CONCISE)
-    assert solveit.ANNOTATE_PROMPT.endswith(CONCISE)
-    assert "Be concise." not in solveit.SYSTEM_PROMPT + solveit.ANNOTATE_PROMPT
+def test_style_and_candor_in_both_prompts():
+    for prompt in (solveit.SYSTEM_PROMPT, solveit.ANNOTATE_PROMPT):
+        assert prompt.endswith(STYLE)
+        assert "Never open by agreeing or praising." in prompt
+        assert "concede only the part that is correct and name it" in prompt
+        assert "Be concise." not in prompt and "short sentences" not in prompt
 
 
 # 24. excerpt cells ---------------------------------------------------------------------------

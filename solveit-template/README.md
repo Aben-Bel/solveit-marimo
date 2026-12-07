@@ -22,8 +22,11 @@ If `solveit-template` already has a `.venv` (for example after running the tests
 ## Usage
 
 - The four headings (`## 1.` to `## 4.`) in `dialog.py` are an optional scaffold; the assistant keeps Pólya's method in mind whether or not they are there. Write the problem, notes and code above the prompt you run; the assistant sees every cell above it, including code output and earlier answers.
-- After editing a prompt's text, re-run the cell, then click **Run**. The answer appears directly below the prompt; running again replaces it.
-- Use **Add code** to turn the python code blocks of an answer into code cells (they are not run).
+- After editing a prompt's text, re-run the cell, then click **Run**. The answer appears directly below the prompt; running again replaces it. While Claude works, that cell shows the elapsed time, each tool call and the text as it is written.
+- Use **Add code** to copy the python code blocks of an answer you have read into code cells (they are not run). It never asks Claude to write code; if there is nothing to copy, it says why.
+- The assistant works in small steps: it gives the next step and stops, so you do the work. It also tells you first when your note, plan or request has a problem, instead of agreeing. To get a whole solution, say that you want it and why.
+- When a prompt turns into a side quest or a dead end, click **Hide from Claude** on it instead of correcting the assistant in a new prompt. The prompt and its answer stay on the page for you but are no longer sent. **Show to Claude** undoes it.
+- To see exactly what a Run sent (system prompt, tools and every cell), open the file named in its Run details: `__marimo__/solveit/sent-<cell id>.md` next to the notebook.
 - Edit or delete answers to steer the assistant; the context is rebuilt from the page on every **Run**.
 - `` $`var` `` in a prompt sends the value of the variable `var`.
 - `` &`fn` `` (or `` &`[f, g]` ``) gives the assistant a function as a tool. Every parameter needs a type hint of `int`, `float`, `str` or `bool`, and the function needs a docstring.

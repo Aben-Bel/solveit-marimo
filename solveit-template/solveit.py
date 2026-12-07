@@ -1,14 +1,15 @@
 """Pólya-style problem solving and paper reading in marimo with Claude.
 
-`prompt(text)` renders Run / Add code buttons; `annotate(text)` does the same but
+`prompt(text)` renders Run / Add code / Hide buttons; `annotate(text)` does the same but
 asks for a Petzold-style, line-by-line annotation of the excerpt above.
-Run writes `_thinking…_` below the prompt, rebuilds the context from every cell
+Run shows live progress below the prompt, rebuilds the context from every cell
 above it (`ai:hide` cells skipped), makes one `claude_agent_sdk.query` call and
 writes the result back as an editable `mo.md` cell with a collapsed Run details
-block that is never sent back. Add code copies python blocks into cells.
+block that is never sent back; the exact request is saved under __marimo__/solveit.
+Add code copies the answer's python blocks into cells. Hide marks a prompt and its
+answer `ai:hide`.
 `load_paper(url)` inserts an arXiv HTML paper as excerpt cells.
-Code mode (`marimo._code_mode`) needs the document context that marimo sets
-only for `marimo pair execute`, so browser clicks are relayed through it.
+Code mode needs the document context set only by `marimo pair execute`; clicks relay.
 The agent gets WebSearch/WebFetch, eight page tools and the user's &`fn` tools,
 and authenticates with the Claude Code login (ANTHROPIC_API_KEY is removed).
 """
@@ -35,6 +36,7 @@ from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     ResultMessage,
+    StreamEvent,
     ToolResultBlock,
     ToolUseBlock,
     UserMessage,
@@ -45,44 +47,59 @@ from claude_agent_sdk import (
 
 LIMIT = 2000
 MARK = "<!-- ai:answer -->"
-THINKING = "_thinking…_"
+THINKING = "thinking…"   # first word of the progress line while Run works
+TICK = 1.0               # seconds between progress updates
+STEPS = 8                # tool calls shown in the progress line
 FAKE_ANSWER = "fake answer\n```python\nx = 1\n```"
 BUILTIN_TOOLS = ["WebSearch", "WebFetch"]
 TOOL_TYPES = (int, float, str, bool)
-SYSTEM_PROMPT = (
-    "Answer the latest prompt directly. Do not list or summarise the cells above unless asked.\n"
-    "Context is only the cells above the prompt. Cells below exist but are not sent, so never "
-    "call something missing because it is not above.\n"
-    "Both $...$ and \\(...\\) render in marimo. Never call either one wrong.\n"
-    "Keep P\u00f3lya's method in mind as a way of thinking (understand the problem, make a plan, "
-    "carry it out, look back), not as steps to announce or headings to look for. "
-    "Never ask which phase the user is in.\n"
-    "Never give a full solution unless asked. Never propose page edits unless asked. Ask at most "
-    "one clarifying question. Be concise: no filler, no repetition, short sentences. Concise is "
-    "not brief: never drop a step, definition or check to save space."
-)
-ANNOTATE_PROMPT = (
-    "Annotate the paper the way Petzold annotates Turing: line by line, nothing assumed.\n"
-    "Explain the excerpt directly above the prompt, in its order. Do not jump ahead in the paper.\n"
-    "Define every symbol and term the first time it appears, and say what it means here.\n"
+CONTEXT_RULE = ("Context is only the cells above the prompt. Cells below exist but are not sent, "
+                "so never call something missing because it is not above.")
+MATH_RULE = "Both $...$ and \\(...\\) render in marimo. Never call either one wrong."
+POLYA_RULE = ("Keep Pólya's method in mind as a way of thinking (understand the problem, make a "
+              "plan, carry it out, look back), not as steps to announce or headings to look for. "
+              "Never ask which phase the user is in.")
+CANDOR_RULE = ("Be candid. If the request is too broad, the plan has a flaw, or the user's reasoning "
+               "or note is wrong, say so first, with the reason. Never open by agreeing or praising. "
+               "When the user pushes back, check the argument: concede only the part that is "
+               "correct and name it; if the user is wrong, say why.")
+STYLE_RULE = ("Write plain, connected prose: no filler, no repetition, no long sentences and no "
+              "clipped fragments. Concise is not brief: never drop a step, definition or check to "
+              "save space.")
+SYSTEM_PROMPT = "\n".join([
+    "Answer the latest prompt directly. Do not list or summarise the cells above unless asked.",
+    CONTEXT_RULE,
+    MATH_RULE,
+    POLYA_RULE,
+    "The user learns by doing it themselves, in small steps. Give the smallest useful next step "
+    "(one idea, one question, or a few lines of code), then stop so the user can take it. If the "
+    "prompt asks several things, say so and answer the first; if it asks for a whole solution, "
+    "program or notebook, say in one sentence that it would take the work away from the user and "
+    "give the first step instead, unless the user has said they want the whole thing and why.",
+    CANDOR_RULE,
+    "Never propose page edits unless asked. Ask at most one clarifying question.",
+    STYLE_RULE,
+])
+ANNOTATE_PROMPT = "\n".join([
+    "Annotate the paper the way Petzold annotates Turing: line by line, nothing assumed.",
+    "Explain the excerpt directly above the prompt, in its order. Do not jump ahead in the paper.",
+    "Define every symbol and term the first time it appears, and say what it means here.",
     "If the excerpt relies on background not yet on the page, give that background first, "
-    "briefly.\n"
-    "Show every step of every derivation. Never write \"it follows that\" without the step.\n"
-    "Where a claim can be checked with numbers, check it with a small example.\n"
-    "Point out errors, gaps or unstated assumptions in the paper.\n"
+    "briefly.",
+    "Show every step of every derivation. Never write \"it follows that\" without the step.",
+    "Where a claim can be checked with numbers, check it with a small example.",
+    "Point out errors, gaps or unstated assumptions in the paper.",
     "Cells marked ## excerpt are text from the paper. A ## note may be the user's own writing or "
     "pasted paper text; judge from its content. If the cell directly above the prompt is the "
-    "user's own writing, check it for mistakes and gaps instead of rewriting it.\n"
-    "End with one question the reader should now be able to answer.\n"
-    "Context is only the cells above the prompt. Cells below exist but are not sent, so never "
-    "call something missing because it is not above.\n"
-    "Both $...$ and \\(...\\) render in marimo. Never call either one wrong.\n"
-    "Keep P\u00f3lya's method in mind as a way of thinking (understand the problem, make a plan, "
-    "carry it out, look back), not as steps to announce or headings to look for. "
-    "Never ask which phase the user is in.\n"
-    "Never propose page edits unless asked. Be concise: no filler, no repetition, short "
-    "sentences. Concise is not brief: never drop a step, definition or check to save space."
-)
+    "user's own writing, check it for mistakes and gaps instead of rewriting it.",
+    "End with one question the reader should now be able to answer.",
+    CONTEXT_RULE,
+    MATH_RULE,
+    POLYA_RULE,
+    CANDOR_RULE,
+    "Never propose page edits unless asked.",
+    STYLE_RULE,
+])
 ANNOTATE_DEFAULT = "Annotate the excerpt directly above."
 PROMPT_FUNCS = ("prompt", "annotate")
 DETAILS_OPEN = "<details><summary>Run details</summary>"
@@ -90,8 +107,11 @@ DETAILS_RE = re.compile(r"\s*<details><summary>Run details</summary>.*?</details
 PREVIEW = 200
 PAPER_RE = re.compile(r"\s*<!-- paper: (\S+) -->\n?")
 STATUS = "<!-- load_paper ai:hide -->"
-
-_prompts = {}  # prompt cell id -> (text, run button, add-code button, notebook filename)
+CODE_STATUS = "<!-- add_code ai:hide -->"
+HIDE_LINE = "# ai:hide"                                  # first line of a hidden prompt cell
+HIDDEN_NOTE = "<!-- ai:hide --> _hidden from Claude_"    # first line of a hidden answer
+SENT_DIR = os.path.join("__marimo__", "solveit")          # exact Run requests, per prompt cell
+_prompts = {}  # prompt cell id -> (text, run, add-code, notebook filename, hide button)
 _kinds = {}  # cell id -> "prompt", "annotate" or "paper" (load_paper; text is the url)
 _tasks = set()  # strong references to running background tasks
 
@@ -141,9 +161,19 @@ def _buttons(text, kind):
     cell_id = rc.cell_id
     run = mo.ui.button(value=0, label="Run", on_click=lambda v: _click(cell_id, "run", v))
     add = mo.ui.button(value=0, label="Add code", on_click=lambda v: _click(cell_id, "add", v))
-    _prompts[cell_id] = (text, run, add, getattr(rc, "filename", None))
+    label = "Show to Claude" if _hidden_now(rc, cell_id) else "Hide from Claude"
+    hide = mo.ui.button(value=0, label=label, on_click=lambda v: _click(cell_id, "hide", v))
+    _prompts[cell_id] = (text, run, add, getattr(rc, "filename", None), hide)
     _kinds[cell_id] = kind
-    return mo.hstack([run, add], justify="start")
+    return mo.hstack([run, add, hide], justify="start")
+
+
+def _hidden_now(rc, cell_id):
+    """Tell whether the running prompt cell starts with the hide line."""
+    try:
+        return rc.graph.cells[cell_id].code.startswith(HIDE_LINE + "\n")
+    except Exception:
+        return False
 
 
 def prompt(text=""):
@@ -176,8 +206,8 @@ def _click(cell_id, action, value):
 
 
 def _start(cell_id, action):
-    """Start the Run, Add code or Load paper task for the cell cell_id."""
-    actions = {"run": run_prompt, "add": add_code, "load": insert_paper}
+    """Start the Run, Add code, Hide or Load paper task for the cell cell_id."""
+    actions = {"run": run_prompt, "add": add_code, "load": insert_paper, "hide": toggle_hide}
     return _spawn(actions[action](cell_id))
 
 
@@ -283,7 +313,15 @@ def note_text(code):
         return PAPER_RE.sub("", text, count=1)
     if MARK not in text:
         return text
-    return strip_details(text.replace(MARK + "\n", "", 1).replace(MARK, "", 1))
+    return strip_details(_answer_body(text))
+
+
+def _answer_body(text):
+    """Return an answer cell's text without its mark and hidden note (Run details kept)."""
+    text = text.replace(MARK + "\n", "", 1).replace(MARK, "", 1)
+    if text.lstrip("\n").startswith(HIDDEN_NOTE):
+        text = text.lstrip("\n")[len(HIDDEN_NOTE):].lstrip("\n")
+    return text
 
 
 def _source(cell):
@@ -416,9 +454,9 @@ def md_source(text):
     return f"mo.md({text!r})"
 
 
-def answer_source(text):
-    """Return the source of an answer cell holding text."""
-    return md_source(f"{MARK}\n{text}")
+def answer_source(text, hidden=False):
+    """Return the source of an answer cell holding text, marked hidden from Claude if asked."""
+    return md_source(f"{MARK}\n{HIDDEN_NOTE}\n\n{text}" if hidden else f"{MARK}\n{text}")
 
 
 def _cells(ctx):
@@ -440,12 +478,31 @@ async def write_answer(cell_id, text):
         cells = _cells(ctx)
         i = _index(cells, cell_id)
         below = cells[i + 1] if i + 1 < len(cells) else None
+        source = answer_source(text, cells[i].code.startswith(HIDE_LINE + "\n"))
         if below is not None and cell_kind(below.code) == "answer":
-            ctx.edit_cell(below.id, code=answer_source(text))
+            ctx.edit_cell(below.id, code=source)
             target = below.id
         else:
-            target = ctx.create_cell(answer_source(text), after=cell_id, hide_code=False)
+            target = ctx.create_cell(source, after=cell_id, hide_code=False)
         ctx.run_cell(target)
+
+
+async def toggle_hide(cell_id):
+    """Hide the prompt in cell_id and its answer from Claude, or show them again."""
+    async with _edit() as ctx:
+        cells = _cells(ctx)
+        i = _index(cells, cell_id)
+        code = cells[i].code
+        hide = not code.startswith(HIDE_LINE + "\n")
+        ctx.edit_cell(cell_id, code=f"{HIDE_LINE}\n{code}" if hide
+                      else code[len(HIDE_LINE) + 1:])
+        ctx.run_cell(cell_id)                                     # updates the button label
+        below = cells[i + 1] if i + 1 < len(cells) else None
+        if below is not None and cell_kind(below.code) == "answer":
+            call = _parse_call(below.code)
+            body = _answer_body(_first_arg(below.code, call) if call is not None else below.code)
+            ctx.edit_cell(below.id, code=answer_source(body, hide))
+            ctx.run_cell(below.id)
 
 
 def _esc(text):
@@ -453,10 +510,12 @@ def _esc(text):
     return html.escape(str(text)).replace("\r", "").replace("\n", " \u23ce ")
 
 
-def run_details(sent, calls, seconds):
+def run_details(sent, calls, seconds, saved=None):
     """Return the collapsed Run details block: what was sent, each tool call, the duration."""
     items = [f"Sent: {sent[0]} cells, {sent[1]} characters" if sent
              else "Sent: nothing (the agent was not called)"]
+    if saved:
+        items.append(f"Exact text sent: {_esc(saved)}")
     for name, args, result in calls:
         call = f"{name}({json.dumps(args, ensure_ascii=False)})"
         items.append(f"<code>{_esc(call)}</code> \u2192 <code>{_esc(result[:PREVIEW])}</code>")
@@ -466,21 +525,119 @@ def run_details(sent, calls, seconds):
     return DETAILS_OPEN + "<ul>" + "".join(f"<li>{i}</li>" for i in items) + "</ul></details>"
 
 
-async def run_prompt(cell_id):
-    """Run the prompt in cell_id: thinking marker, context, agent call, answer and Run details."""
-    start, sent, calls = time.monotonic(), None, []
+def _step(name, args):
+    """Describe one tool call in a short line for the progress display."""
+    if name == "WebSearch":
+        text = f"searching the web: {args.get('query', '')}"
+    elif name == "WebFetch":
+        text = f"reading {args.get('url', '')}"
+    else:
+        shown = ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in args.items())
+        text = f"{name}({shown})"
+    text = _squash(text).replace("`", "'")
+    return text if len(text) <= 80 else text[:79] + "\u2026"
+
+
+class Progress:
+    """What the agent is doing while it works: elapsed time, tool calls, streamed text."""
+
+    def __init__(self, label=THINKING):
+        """Start the clock; label is the first word of the progress line."""
+        self.label, self.start = label, time.monotonic()
+        self.steps, self.thought, self.text = [], "", ""
+
+    def step(self, name, args):
+        """Record a tool call."""
+        self.steps.append(_step(name, args))
+
+    def event(self, event):
+        """Take one raw API stream event: a new message clears the streamed text."""
+        if event.get("type") == "message_start":
+            self.thought = self.text = ""
+        elif event.get("type") == "content_block_delta":
+            delta = event.get("delta") or {}
+            if delta.get("type") == "text_delta":
+                self.text += delta.get("text", "")
+            elif delta.get("type") == "thinking_delta":
+                self.thought += delta.get("thinking", "")
+
+    def render(self):
+        """Return the progress as markdown."""
+        parts = [f"_{self.label} {int(time.monotonic() - self.start)} s_"]
+        if self.steps:
+            more = len(self.steps) - STEPS
+            parts.append("\n".join(([f"- \u2026 {more} earlier"] if more > 0 else [])
+                                   + [f"- `{s}`" for s in self.steps[-STEPS:]]))
+        if self.thought and not self.text:
+            parts.append("> " + html.escape(_squash(self.thought)[-300:], quote=False))
+        if self.text:
+            parts.append(self.text)
+        return "\n\n".join(parts)
+
+
+async def _show_progress(write, progress, last, stop):
+    """Write progress.render() every TICK seconds when it changed, until stop is set."""
+    while not stop.is_set():
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(stop.wait(), TICK)
+        text = progress.render()
+        if text != last and not stop.is_set():
+            try:
+                await write(text)
+            except Exception as e:     # e.g. the cell was deleted; the final write reports it
+                print(f"solveit: progress display stopped: {e}", file=sys.stderr)
+                return
+            last = text
+
+
+@contextlib.asynccontextmanager
+async def _showing(write, progress):
+    """Show progress with write now and while the block runs; stop before the block's result."""
+    first = progress.render()
+    await write(first)
+    stop = asyncio.Event()
+    task = asyncio.get_running_loop().create_task(_show_progress(write, progress, first, stop))
     try:
-        await write_answer(cell_id, THINKING)
-        ctx = _context()
-        text, kind = _prompts[cell_id][0], _kinds.get(cell_id, "prompt")
-        context = build_context(ctx, cell_id, text, kind)
-        tools = user_tools(text, ctx.globals)
-        sent = (len(context_cells(ctx, cell_id)), len(context))
-        system = ANNOTATE_PROMPT if kind == "annotate" else SYSTEM_PROMPT
-        answer = await ask(context, tools, calls, system)
+        yield progress
+    finally:
+        stop.set()
+        await task
+
+
+def save_sent(cell_id, system, tools, context):
+    """Save the exact request of a Run next to the notebook; return the path or why it failed."""
+    filename = _prompts[cell_id][3]
+    if not filename:
+        return None
+    try:
+        root = os.path.dirname(os.path.abspath(filename))
+        path = os.path.join(root, SENT_DIR, f"sent-{cell_id}.md")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        names = BUILTIN_TOOLS + list(PAGE_TOOLS) + [t.name for t in tools]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"# System prompt\n\n{system}\n\n# Tools\n\n{', '.join(names)}\n\n"
+                    f"# Message\n\n{context}\n")
+        return os.path.relpath(path, root)
+    except OSError as e:
+        return f"not saved ({e})"
+
+
+async def run_prompt(cell_id):
+    """Run the prompt in cell_id: live progress, context, agent call, answer and Run details."""
+    start, sent, calls, saved = time.monotonic(), None, [], None
+    try:
+        async with _showing(lambda t: write_answer(cell_id, t), Progress()) as progress:
+            ctx = _context()
+            text, kind = _prompts[cell_id][0], _kinds.get(cell_id, "prompt")
+            context = build_context(ctx, cell_id, text, kind)
+            tools = user_tools(text, ctx.globals)
+            sent = (len(context_cells(ctx, cell_id)), len(context))
+            system = ANNOTATE_PROMPT if kind == "annotate" else SYSTEM_PROMPT
+            saved = save_sent(cell_id, system, tools, context)
+            answer = await ask(context, tools, calls, system, progress)
     except Exception as e:
         answer = f"**Error:** {e}"
-    details = run_details(sent, calls, time.monotonic() - start)
+    details = run_details(sent, calls, time.monotonic() - start, saved)
     await write_answer(cell_id, f"{answer.rstrip()}\n\n{details}")
 
 
@@ -492,15 +649,36 @@ def code_blocks(text):
 
 
 async def add_code(cell_id):
-    """Create a cell for each python code block of the answer below cell_id, without running."""
+    """Copy the python blocks of the answer below cell_id into new cells (not run), or say why not."""
     async with _context(skip_staleness_check=True, skip_validation=True) as ctx:
         cells = _cells(ctx)
         i = _index(cells, cell_id)
-        if i + 1 >= len(cells) or cell_kind(cells[i + 1].code) != "answer":
-            return
-        after = cells[i + 1].id
-        for code in code_blocks(note_text(cells[i + 1].code)):
+        answer = None
+        if i + 1 < len(cells) and cell_kind(cells[i + 1].code) == "answer":
+            answer, i = note_text(cells[i + 1].code), i + 1
+        anchor = cells[i].id
+        if i + 1 < len(cells) and CODE_STATUS in cells[i + 1].code:
+            ctx.delete_cell(cells[i + 1].id)          # an old Add code message
+        blocks = code_blocks(answer or "")
+        after = anchor
+        for code in blocks:
             after = ctx.create_cell(code, after=after, hide_code=False)
+    if answer is None:
+        reason = "There is no answer yet. Click **Run** first."
+    elif answer.startswith(f"_{THINKING}"):
+        reason = "Run is still working. Click **Add code** when the answer is there."
+    elif not blocks:
+        reason = "This answer has no python code block, so there is nothing to add."
+    else:
+        return
+    await _code_status(anchor, reason)
+
+
+async def _code_status(anchor, text):
+    """Write the Add code message cell (hidden from the agent) directly below anchor."""
+    async with _edit() as ctx:
+        cid = ctx.create_cell(md_source(f"{CODE_STATUS}\n{text}"), after=anchor, hide_code=True)
+        ctx.run_cell(cid)
 
 
 # ---------------------------------------------------------------- load_paper
@@ -804,17 +982,21 @@ async def insert_paper(cell_id):
 
 
 def read_cell(i: int) -> str:
-    """Return cell i's source, plus its output if it is a code cell."""
+    """Return cell i's source, plus its output if it is a code cell (hidden cells withheld)."""
     cell = _cells(_context())[i]
+    if "ai:hide" in cell.code:
+        return f"cell {i} is hidden from you (ai:hide)"
     if cell_kind(cell.code) == "code":
         return _cut(f"{cell.code}\n## output\n{_output_text(cell)}")
     return _cut(_source(cell))
 
 
 def find_cells(pattern: str) -> str:
-    """Return `index: first matching line` for each cell whose source matches pattern."""
+    """Return `index: first matching line` for each visible cell whose source matches pattern."""
     rx, lines = re.compile(pattern), []
     for i, cell in enumerate(_cells(_context())):
+        if "ai:hide" in cell.code:
+            continue
         code = _source(cell)
         hit = next((line for line in code.splitlines() if rx.search(line)), None)
         if hit is None and rx.search(code):
@@ -955,7 +1137,8 @@ def agent_options(user_fns, system_prompt=SYSTEM_PROMPT):
         servers["user"] = create_sdk_mcp_server(name="user", tools=user_fns)
         allowed += [f"mcp__user__{t.name}" for t in user_fns]
     return ClaudeAgentOptions(system_prompt=system_prompt, tools=list(BUILTIN_TOOLS),
-                              mcp_servers=servers, allowed_tools=allowed)
+                              mcp_servers=servers, allowed_tools=allowed,
+                              include_partial_messages=True)
 
 
 def _result_text(block):
@@ -973,8 +1156,8 @@ def _tool_name(name):
     return re.sub(r"^mcp__[^_]+__", "", name)
 
 
-async def ask(context, user_fns=(), calls=None, system_prompt=SYSTEM_PROMPT):
-    """Send context to Claude in a new session; return the result and append its tool calls."""
+async def ask(context, user_fns=(), calls=None, system_prompt=SYSTEM_PROMPT, progress=None):
+    """Ask Claude in a new session; return the result, append tool calls, feed progress."""
     calls = [] if calls is None else calls
     if os.environ.get("SOLVEIT_FAKE_AGENT") == "1":
         return FAKE_ANSWER
@@ -987,6 +1170,11 @@ async def ask(context, user_fns=(), calls=None, system_prompt=SYSTEM_PROMPT):
                 if isinstance(block, ToolUseBlock):
                     pending[block.id] = len(calls)
                     calls.append([_tool_name(block.name), block.input, ""])
+                    if progress is not None:
+                        progress.step(_tool_name(block.name), block.input)
+        elif isinstance(message, StreamEvent):
+            if progress is not None and message.parent_tool_use_id is None:
+                progress.event(message.event)
         elif isinstance(message, UserMessage) and isinstance(message.content, list):
             for block in message.content:
                 if isinstance(block, ToolResultBlock) and block.tool_use_id in pending:

@@ -36,17 +36,17 @@ solveit-template/
 
 5.1 A prompt cell is a code cell of the form `prompt("""<text>""")`.
 
-5.2 `prompt(text)` records the id of the cell that called it (section 10.2), and returns two buttons side by side: **Run** and **Add code**.
+5.2 `prompt(text)` records the id of the cell that called it (section 10.2), and returns three buttons side by side: **Run**, **Add code** and **Hide from Claude** (section 5.9).
 
 5.3 Running or re-running a prompt cell never calls the agent. The agent is called only when **Run** is clicked.
 
 5.4 **Run** starts a background task (section 10.3) that does the following, in order:
-1. Writes or replaces the answer cell (section 8) with the text `_thinking…_`.
+1. Writes or replaces the answer cell (section 8) with live progress (section 7.8), updated about once a second until the agent returns.
 2. Builds the context (section 6).
 3. Calls the agent (section 7).
 4. Replaces the answer cell with the agent's answer, or with `**Error:** <message>` if any step failed, followed by the Run details block (section 8.4).
 
-5.5 **Add code** creates one code cell for each fenced code block in the answer cell whose language tag is `python` or absent. The cells go directly below the answer cell, in order, and are not run.
+5.5 **Add code** creates one code cell for each fenced code block in the answer cell whose language tag is `python` or absent. The cells go directly below the answer cell, in order, and are not run. Add code never calls the agent: AI code reaches the page only from an answer the user has read. When there is nothing to copy, it writes a message cell (marked `<!-- add_code ai:hide -->`, code hidden) directly below the answer, or below the prompt when there is no answer, saying why: there is no answer yet, Run is still working, or the answer has no python code block. The next Add code click removes the message.
 
 5.6 The prompt text is the `text` argument from the cell's most recent run.
 
@@ -59,6 +59,8 @@ solveit-template/
 4. Splits the paper into blocks (section 8.5) and inserts one excerpt cell per block directly below the load cell, in order, with hidden code, and runs each one.
 
 On any error, nothing is inserted: a status note `**load_paper failed:** <message>` is written directly below the load cell (replacing an earlier status note there) and run. The status note contains `ai:hide`, so it is never sent as context. A successful load removes it.
+
+5.9 **Hide from Claude.** The third button hides the prompt and its answer from the agent, for side quests and dead ends (the post's "dialog engineering": prune the page instead of correcting the AI in it). A click adds the line `# ai:hide` at the top of the prompt cell, and the visible line `<!-- ai:hide --> _hidden from Claude_` at the top of its answer (Run details kept), then re-runs both. The button then reads **Show to Claude**, and a click on it removes both lines, restoring both cells exactly. A Run of a hidden prompt writes a hidden answer. Hidden cells are excluded from the context (section 6.1) and from `read_cell` and `find_cells`.
 
 ## 6. Context
 
@@ -93,8 +95,8 @@ On any error, nothing is inserted: a status note `**load_paper failed:** <messag
 
 | Tool | Behaviour | Result |
 |---|---|---|
-| `read_cell(i)` | Reads cell `i` | Source, plus the output if it is a code cell |
-| `find_cells(pattern)` | Regular-expression search over all cell sources | `index: first matching line`, one line per cell |
+| `read_cell(i)` | Reads cell `i` | Source, plus the output if it is a code cell; for a cell containing `ai:hide`, only `cell <i> is hidden from you (ai:hide)` |
+| `find_cells(pattern)` | Regular-expression search over all cell sources, skipping cells that contain `ai:hide` | `index: first matching line`, one line per cell |
 | `add_cell(after, content, kind)` | Inserts a cell after cell `after`. `kind` is `note` (wrapped as in section 8) or `code`. The new cell is not run. | Index of the new cell |
 | `replace_in_cell(i, old, new)` | Replaces exact text. Fails unless `old` occurs exactly once. | `ok`, or the reason it failed |
 | `sub_cells(pattern, repl, indices)` | Regular-expression substitution over the given cells, or over all cells if `indices` is empty | `{index: number of replacements}` |
@@ -104,13 +106,16 @@ On any error, nothing is inserted: a status note `**load_paper failed:** <messag
 
 After changing a cell, a page tool re-runs that cell. `read_cell` and `find_cells` see answer cells without their Run details block.
 
-7.5 **System prompt.** The system prompt is fixed text in `solveit.py`, one rule per line:
+7.5 **System prompt.** The system prompt is fixed text in `solveit.py`, one rule per line. It makes learning mode the default (the user does the work, one small step at a time) and requires candor (Radical Candor: challenge directly, never open by agreeing):
 
 > Answer the latest prompt directly. Do not list or summarise the cells above unless asked.
 > Context is only the cells above the prompt. Cells below exist but are not sent, so never call something missing because it is not above.
 > Both $...$ and \(...\) render in marimo. Never call either one wrong.
 > Keep Pólya's method in mind as a way of thinking (understand the problem, make a plan, carry it out, look back), not as steps to announce or headings to look for. Never ask which phase the user is in.
-> Never give a full solution unless asked. Never propose page edits unless asked. Ask at most one clarifying question. Be concise: no filler, no repetition, short sentences. Concise is not brief: never drop a step, definition or check to save space.
+> The user learns by doing it themselves, in small steps. Give the smallest useful next step (one idea, one question, or a few lines of code), then stop so the user can take it. If the prompt asks several things, say so and answer the first; if it asks for a whole solution, program or notebook, say in one sentence that it would take the work away from the user and give the first step instead, unless the user has said they want the whole thing and why.
+> Be candid. If the request is too broad, the plan has a flaw, or the user's reasoning or note is wrong, say so first, with the reason. Never open by agreeing or praising. When the user pushes back, check the argument: concede only the part that is correct and name it; if the user is wrong, say why.
+> Never propose page edits unless asked. Ask at most one clarifying question.
+> Write plain, connected prose: no filler, no repetition, no long sentences and no clipped fragments. Concise is not brief: never drop a step, definition or check to save space.
 
 7.6 The answer is the `result` field of the final `ResultMessage`. Tool calls are read from the same message stream: each `ToolUseBlock` (name and arguments) is paired with the `ToolResultBlock` that has its id. This covers the built-in, page and user tools.
 
@@ -125,8 +130,13 @@ After changing a cell, a page tool re-runs that cell. `read_cell` and `find_cell
 > Point out errors, gaps or unstated assumptions in the paper.
 > Cells marked ## excerpt are text from the paper. A ## note may be the user's own writing or pasted paper text; judge from its content. If the cell directly above the prompt is the user's own writing, check it for mistakes and gaps instead of rewriting it.
 > End with one question the reader should now be able to answer.
-> *(the context, math and Pólya rules of section 7.5, word for word)*
-> Never propose page edits unless asked. Be concise: no filler, no repetition, short sentences. Concise is not brief: never drop a step, definition or check to save space.
+> *(the context, math, Pólya and candor rules of section 7.5, word for word)*
+> Never propose page edits unless asked.
+> *(the prose rule of section 7.5, word for word)*
+
+The annotation prompt has no small-step rule: annotating the whole excerpt is the step the user asked for.
+
+7.8 **Live progress.** The query sets `include_partial_messages=True`. While the agent works, the progress text is: the label and the whole seconds elapsed (`_thinking… 12 s_`); one line per tool call (the last 8, with a count of earlier ones; web searches and fetches in words, page and user tools as `name(arg=value)`, each at most 80 characters); then the text the agent is writing in its current message, streamed. Before any text arrives, the last 300 characters of its thinking are shown as a quote, if the stream has any. Stream events from subagents are ignored. The display is updated only when it changed, and stops before the final answer is written. If the cell cannot be written (for example it was deleted), the display stops and the final write reports the problem.
 
 ## 8. Answer cell
 
@@ -150,6 +160,7 @@ If the text contains `"""` or ends with a backslash, the cell is written as `mo.
 ```
 
 - `<n>` is the number of cells sent as context (section 6.1) and `<m>` the length of the context. If the agent was not called, the line is `Sent: nothing (the agent was not called)`.
+- **What was sent, exactly.** Before the agent is called, the full request is saved as `__marimo__/solveit/sent-<cell id>.md` next to the notebook (one file per prompt cell, replaced on each Run): `# System prompt`, `# Tools` (names) and `# Message` (the context). The item after `Sent:` is `Exact text sent: <that relative path>`. If the file cannot be written, the item is `Exact text sent: not saved (<reason>)` and the Run goes on. With no notebook path (tests), there is no item.
 - There is one item per tool call, in order: the tool name without its `mcp__<server>__` prefix, its arguments as JSON, and the first 200 characters of its result (`error: ` first if the tool failed). With no tool calls, the item is `Tool calls: none`.
 - The duration is the wall time of the Run, from the click to the answer.
 - The block is a single line of HTML, and every value is HTML-escaped with newlines replaced by `⏎`, so no tool result can end the block early, render as math, or add code blocks for **Add code**.
@@ -252,7 +263,7 @@ The README has these sections:
    uv sync
    uv run marimo edit dialog.py
    ```
-4. **Usage:** work through the four headings in order. After editing a prompt's text, re-run the cell, then click **Run**. Use **Add code** to turn suggested code into cells. Edit or delete answers to steer the assistant. `` $`var` `` sends a variable's value; `` &`fn` `` gives the assistant a function as a tool; `ai:hide` keeps a cell out of the context. Ask the assistant to change the page when you want it to edit cells. To read a paper: `load_paper("<arXiv link>")`, click **Load paper**, then put `annotate()` under any excerpt and click **Run**.
+4. **Usage:** work through the four headings in order. After editing a prompt's text, re-run the cell, then click **Run**. Use **Add code** to copy code from an answer you have read into cells. Use **Hide from Claude** on side quests and dead ends instead of correcting the assistant in later prompts. Each Run's exact request is saved; its path is in Run details. Edit or delete answers to steer the assistant. `` $`var` `` sends a variable's value; `` &`fn` `` gives the assistant a function as a tool; `ai:hide` keeps a cell out of the context. Ask the assistant to change the page when you want it to edit cells. To read a paper: `load_paper("<arXiv link>")`, click **Load paper**, then put `annotate()` under any excerpt and click **Run**.
 5. **Export:** `uv run marimo export html dialog.py -o dialog.html` and `uv run marimo export md dialog.py -o dialog.md`.
 6. **Tests:** `uv run playwright install chromium`, then `uv run pytest`.
 
@@ -276,13 +287,13 @@ The README has these sections:
 14. `check_render` reports no leftovers for `$\epsilon>0$`, nor for `$$S_d=1\tag{8}$$` as its own paragraph. It reports a leftover for `\epsilon>0` with no delimiters.
 15. `run_python` returns standard output and the last expression, and leaves the kernel globals unchanged.
 16. `ANTHROPIC_API_KEY` is not passed to the agent.
-17. The system prompt is exactly the five rules of section 7.5, and none of the earlier rules remain.
+17. The system prompt is exactly the eight rules of section 7.5, and none of the earlier rules remain (including "Never give a full solution unless asked", "short sentences" and "Be concise").
 18. The Run details block follows section 8.4: placement after the answer, collapsed, cells and characters sent, every tool call with its arguments and the first 200 characters of its result, the duration, and `Tool calls: none` or `Sent: nothing` when they apply.
 19. The Run details block is not in the context of a later prompt, and `read_cell`, `find_cells`, `check_render` and **Add code** ignore it. Tool results containing newlines, code fences, `</details>`, `$`, `"""` or a trailing backslash cannot break it.
 20. For answers ending in plain text, a newline, a backslash, `"""`, emphasis, dashes, a quote, a code block, display math or an ellipsis, written and then replaced, the answer cell holds exactly the answer and the Run details block, with nothing after it.
 21. `annotate()` and `prompt()` record their cell id, text and kind. Annotate cells are prompt cells for every other purpose (answer placement, Add code, an unparsable cell).
 22. An annotate cell's Run sends the annotation system prompt; a prompt cell's Run still sends the system prompt. Empty annotate text is sent as `Annotate the excerpt directly above.` Earlier annotate cells appear as in section 6.2.
-23. The annotation system prompt has the rules of section 7.7, shares the context, math and Pólya rules word for word, and has no "Never give a full solution". Both system prompts end with the definition of concise, and neither says only "Be concise."
+23. The annotation system prompt has the rules of section 7.7, shares the context, math and Pólya rules word for word, and has no "Never give a full solution". Both system prompts end with the prose rule and contain the candor rule; neither says "Be concise" or "short sentences". The annotation prompt has no small-step rule.
 24. Excerpt cells follow sections 6.2 and 8.5, also in the form marimo saves (leading newline). A note that mentions the mark later in its text is still a note. `check_render` and `read_cell` accept excerpts.
 25. URL normalisation follows section 5.8 step 1, including the error case.
 26. A small LaTeXML page with every element kind of section 8.5, plus page chrome, gives exactly the expected blocks.
@@ -292,6 +303,10 @@ The README has these sections:
 30. A second load of the same paper fetches and inserts nothing. It writes one status note, which later loads reuse.
 31. A failed download, a bad source or a page that is not LaTeXML writes a status note with the reason, and a later successful load removes it. The status note is never sent as context.
 32. A 404 is explained, other HTTP errors give their code, and the download sends `User-Agent: solveit` with a 30 s timeout.
+33. Progress follows section 7.8: elapsed time, tool lines (formatting, truncation, the last 8), thinking only before text, streamed text reset by a new message, subagent events ignored. Run shows it in the answer cell while the agent works, and the final answer contains none of it. A deleted cell stops the display.
+34. Add code never calls the agent. Without an answer, with an answer that has no python block, or while Run is still working, it writes the message of section 5.5 in the right place; the next click replaces or removes it; the message is never sent as context.
+35. Each Run saves its exact request as in section 8.4 (system prompt, tool names including user tools, message), and Run details give the path; a failed save is reported and the Run still answers; no path, no item.
+36. Hide follows section 5.9: the marks on prompt and answer, both re-run, Run details kept, hidden cells left out of a later prompt's context, showing again restores both cells exactly, a Run of a hidden prompt writes a hidden answer, the button label follows the cell, and `read_cell` and `find_cells` withhold hidden cells.
 
 ### 12.2 Integration test (live kernel, fake agent)
 
@@ -317,6 +332,8 @@ The test does the following:
 9. Runs `marimo export html` and `marimo export md`, and checks that both contain `fake answer`.
 10. Clicks **Run** and **Add code** of the second prompt cell with real browser clicks (no code-mode document, so the click is relayed through `marimo pair execute`).
 11. Serves the small LaTeXML page from `tests/data` on a local HTTP server, adds a `load_paper(<its url>)` cell and clicks **Load paper** in the browser. Checks that the 10 excerpt cells sit directly below it in order, in code mode and in the saved file with hidden code; that the live kernel classes them as excerpts and renders all their math (the only visible `$` is the escaped literal `$5`); that a second click adds only the status note; and that an `annotate()` cell under the first excerpt sends that excerpt, without its mark, as context and gets an answer with Run details directly below it. The local server is shut down after the test.
+12. Adds a prompt cell with no answer and clicks its **Add code** in the browser; checks that only the "no answer yet" message appears below it, and no code cell.
+13. Clicks **Hide from Claude** on the first prompt in the browser; checks the marks on the prompt and its answer, the **Show to Claude** label, that the prompt is left out of a later prompt's context, and that clicking **Show to Claude** restores both cells exactly. Step 5 also checks that the Run details name the saved request file and that it holds the system prompt and the prompt.
 
 ### 12.3 Live check
 
