@@ -1,0 +1,258 @@
+# Specification: marimo Problem-Solving Template
+
+## 1. Scope
+
+This document specifies a template folder for solving problems in a marimo notebook with an AI assistant. A user copies the folder once per problem. The notebook is structured around Pólya's four phases of problem solving: understand the problem, make a plan, carry out the plan, look back. A prompt cell sends the content of the page above it to Claude through the Claude Agent SDK, and the answer is inserted into the notebook as an editable markdown cell.
+
+## 2. Principles
+
+1. **Shared context.** The assistant receives every cell above the prompt: notes, code, code output and earlier answers.
+2. **Rebuilt context.** The context is rebuilt from the page on every run. If the user edits or deletes an answer, the assistant's next run sees the change.
+3. **Small steps.** The assistant supports one small, verifiable step at a time and does not give a full solution unless the user asks for one.
+4. **Verification.** The assistant checks the result of any change it makes before it reports that the change is done.
+
+## 3. Deliverable
+
+```
+solveit-template/
+  README.md
+  pyproject.toml
+  .gitignore          # .venv/, __marimo__/
+  solveit.py          # all production code
+  dialog.py           # starter notebook
+  tests/
+```
+
+## 4. Requirements on the implementation
+
+1. All production code is in `solveit.py`. No functionality beyond this specification.
+2. `solveit.py` begins with a module docstring of at most 15 lines that describes the design. Every function has a one-line docstring.
+3. Tests are unlimited in number. Unit tests mock the notebook interface and the agent, so they never call the model.
+4. The environment is managed with `uv`, using a project-local `.venv` and Python 3.11 or newer.
+5. Dependencies are pinned exactly: `marimo==0.26.1` and `claude-agent-sdk==0.2.190`. Development dependencies: `pytest`, `pytest-asyncio` and `playwright`. The marimo version must not be changed, because section 10.1 relies on an internal marimo API.
+6. **Authentication** uses the user's existing Claude Code login. No API key is used or requested. `solveit.py` removes `ANTHROPIC_API_KEY` from the environment passed to the agent, so that the login is always used.
+
+## 5. Prompt cell
+
+5.1 A prompt cell is a code cell of the form `prompt("""<text>""")`.
+
+5.2 `prompt(text)` records the id of the cell that called it (section 10.2), and returns two buttons side by side: **Run** and **Add code**.
+
+5.3 Running or re-running a prompt cell never calls the agent. The agent is called only when **Run** is clicked.
+
+5.4 **Run** starts a background task (section 10.3) that does the following, in order:
+1. Writes or replaces the answer cell (section 8) with the text `_thinking…_`.
+2. Builds the context (section 6).
+3. Calls the agent (section 7).
+4. Replaces the answer cell with the agent's answer, or with `**Error:** <message>` if any step failed.
+
+5.5 **Add code** creates one code cell for each fenced code block in the answer cell whose language tag is `python` or absent. The cells go directly below the answer cell, in order, and are not run.
+
+5.6 The prompt text is the `text` argument from the cell's most recent run.
+
+## 6. Context
+
+6.1 The context consists of every cell above the prompt cell, in page order. A cell whose source contains `ai:hide` is excluded.
+
+6.2 Each included cell is represented as follows:
+
+| Cell | Identified by | Representation |
+|---|---|---|
+| Answer | source contains `<!-- ai:answer -->` | `## answer`, followed by its markdown text |
+| Note | source is a call `mo.md(...)` | `## note`, followed by the string argument, extracted with `ast` |
+| Prompt | source calls `prompt(` | `## prompt`, followed by the text argument |
+| Code | any other cell | `## code` and the source, then `## output` and the output with HTML tags removed, then the standard output. Truncated to 2000 characters. |
+
+6.3 The prompt text comes last, under the heading `## current prompt`.
+
+6.4 **Variable injection.** In the prompt text, `` $`name` `` is replaced with `repr()` of the global variable `name`, truncated to 2000 characters. If the variable is not defined, it is replaced with `<name: not defined>`.
+
+6.5 **User tools.** In the prompt text, `` &`f` `` or `` &`[f, g]` `` exposes those global functions to the agent as tools (section 7.3).
+
+## 7. Agent
+
+7.1 Each **Run** makes exactly one call to `claude_agent_sdk.query`. Each call starts a new session.
+
+7.2 **Built-in tools** are restricted to `WebSearch` and `WebFetch`.
+
+7.3 **User tools.** Every parameter of an exposed function must have a type hint of `int`, `float`, `str` or `bool`, and the function must have a docstring. The tool's input schema is built from the type hints, and its description is the docstring. The tool returns `str(result)`, or the text of the exception if the function raises one, truncated to 2000 characters. If a named function does not exist, or does not meet these conditions, the answer cell shows `**Error:** <message>` and the agent is not called.
+
+7.4 **Page tools** are always available. A cell is addressed by its index on the page. Every result is truncated to 2000 characters.
+
+| Tool | Behaviour | Result |
+|---|---|---|
+| `read_cell(i)` | Reads cell `i` | Source, plus the output if it is a code cell |
+| `find_cells(pattern)` | Regular-expression search over all cell sources | `index: first matching line`, one line per cell |
+| `add_cell(after, content, kind)` | Inserts a cell after cell `after`. `kind` is `note` (wrapped as in section 8) or `code`. The new cell is not run. | Index of the new cell |
+| `replace_in_cell(i, old, new)` | Replaces exact text. Fails unless `old` occurs exactly once. | `ok`, or the reason it failed |
+| `sub_cells(pattern, repl, indices)` | Regular-expression substitution over the given cells, or over all cells if `indices` is empty | `{index: number of replacements}` |
+| `delete_cell(i)` | Deletes cell `i` | `ok` |
+| `check_render(indices)` | Renders each listed note (section 10.4) | For each index: how many math expressions rendered, and up to 3 snippets of `$` or LaTeX commands that did not |
+| `run_python(code)` | Runs code in a namespace copied from the kernel globals. Does not change the kernel globals. | Standard output, plus the `repr` of the last expression |
+
+After changing a cell, a page tool re-runs that cell.
+
+7.5 **System prompt.** The system prompt is fixed text in `solveit.py`:
+
+> You assist with Pólya's method. Find the nearest heading above the current prompt that begins `## 1.`, `## 2.`, `## 3.` or `## 4.`, and act for that phase. 1. Understand: identify the unknown, the data and the condition; suggest a figure and notation. 2. Plan: suggest heuristics (a related problem, a simpler or partial problem, working backwards, an auxiliary element, an analogy, splitting into parts, using all the data) and ask questions; do not solve. 3. Carry out: one small step at a time, a few lines of code in a fenced block, which the user runs and checks. 4. Look back: verify the result, find another method, generalise. Ask a clarifying question when the request is unclear. Do not give a full solution unless asked. Change cells only when the user asks you to change the page. Prefer `sub_cells` and `replace_in_cell` over rewriting whole cells. After editing notes, call `check_render` on every changed cell, and report its result before you say you are done. In markdown, write inline math as `$...$` and display math as `$$...$$` on its own line. Be concise.
+
+7.6 The answer is the `result` field of the final `ResultMessage`.
+
+## 8. Answer cell
+
+8.1 An answer cell has this form:
+
+```python
+mo.md(r"""<!-- ai:answer -->
+<answer text>""")
+```
+
+If the text contains `"""` or ends with a backslash, the cell is written as `mo.md(<repr of the text>)` instead.
+
+8.2 The answer cell sits directly below its prompt cell. A second **Run** replaces it, and never adds another one.
+
+8.3 After it is written, the answer cell is run.
+
+## 9. Starter notebook `dialog.py`
+
+The starter notebook contains, in order:
+
+1. A cell with `import marimo as mo` and `from solveit import prompt`.
+2. A note `## 1. Understand the problem` with the text: *What is the unknown? What are the data? What is the condition? Draw a figure. Introduce notation. Restate the problem.* Then a prompt cell: `prompt("""Help me restate the problem.""")`.
+3. A note `## 2. Make a plan` with the text: *A related problem? A simpler or partial problem? Work backwards? An auxiliary element? Split into parts? Are all the data used?* Then a prompt cell with empty text.
+4. A note `## 3. Carry out the plan` with the text: *A few lines at a time. Check every output.* Then a prompt cell with empty text.
+5. A note `## 4. Look back` with the text: *Check the result. Another method? Does it generalise? What was learned?* Then a prompt cell with empty text.
+
+## 10. Implementation reference
+
+All facts in this section were verified against marimo 0.26.1 and claude-agent-sdk 0.2.190.
+
+### 10.1 Reading and editing the notebook (marimo code mode, an internal API)
+
+```python
+import marimo._code_mode as cm
+
+ctx = cm.get_context()               # reading works without `async with`
+for c in ctx.cells.values():         # page order
+    c.id, c.code, c.output, c.console_outputs
+ctx.globals                          # kernel globals
+ctx.cells.grep(pattern)
+
+async with cm.get_context(skip_staleness_check=True) as ctx:   # edits are applied and saved on exit
+    new_id = ctx.create_cell(code, after=cell_id, hide_code=False)  # inserted directly below cell_id
+    ctx.edit_cell(cell_id, code=new_code)
+    ctx.delete_cell(cell_id)
+    ctx.run_cell(new_id)             # new or edited cells run only when run_cell is called
+```
+
+- `c.output` is `None` or has `.mimetype` and `.data`, where `.data` is HTML for code cells.
+- Each item in `c.console_outputs` has `.channel` and `.data`.
+- Outputs are a snapshot taken when `get_context()` is called, so `get_context()` must be called again for each run.
+
+### 10.2 A cell's own id
+
+```python
+from marimo._runtime.context import get_context as runtime_context
+cell_id = runtime_context().cell_id     # called while the cell is running
+```
+
+### 10.3 Buttons and background work
+
+- `mo.ui.button(value=0, on_click=f, label=...)` calls `f(value)` in the kernel on a click only. Running the cell does not call `f`.
+- Inside `f`, `asyncio.get_running_loop().create_task(coroutine)` starts the background work. The kernel stays responsive while the task runs, and code mode can edit cells from inside the task.
+- `marimo export html` and `marimo export md` do not click buttons, and they include the answer cells.
+
+### 10.4 Math rendering
+
+- Inline math renders when written as `$...$` or `\(...\)`.
+- Display math renders when written as `$$...$$` forming its own paragraph. `\tag{n}` is supported.
+- `mo.md(text).text` returns the rendered HTML. Each rendered expression appears as a `<marimo-tex>` element. A `$` or LaTeX command outside those elements did not render.
+
+### 10.5 Claude Agent SDK
+
+```python
+from claude_agent_sdk import query, ClaudeAgentOptions, ResultMessage, tool, create_sdk_mcp_server
+
+@tool("name", "description", {"a": float, "b": str})
+async def handler(args):
+    return {"content": [{"type": "text", "text": "..."}]}
+
+server = create_sdk_mcp_server(name="page", tools=[...])
+options = ClaudeAgentOptions(
+    system_prompt=SYSTEM_PROMPT,
+    tools=["WebSearch", "WebFetch"],             # restricts the built-in tools
+    mcp_servers={"page": page_server, "user": user_server},
+    allowed_tools=["WebSearch", "WebFetch", "mcp__page__read_cell", ...],   # names: mcp__<server>__<tool>
+)
+async for message in query(prompt=context, options=options):
+    if isinstance(message, ResultMessage):
+        answer = message.result
+```
+
+The SDK includes the Claude Code program, so no separate installation is needed.
+
+## 11. README
+
+The README has these sections:
+
+1. **Purpose:** two sentences.
+2. **Prerequisites:** `uv`, and a logged-in Claude Code.
+3. **New problem:**
+   ```
+   cp -r solveit-template my-problem && cd my-problem
+   uv sync
+   uv run marimo edit dialog.py
+   ```
+4. **Usage:** work through the four headings in order. After editing a prompt's text, re-run the cell, then click **Run**. Use **Add code** to turn suggested code into cells. Edit or delete answers to steer the assistant. `` $`var` `` sends a variable's value; `` &`fn` `` gives the assistant a function as a tool; `ai:hide` keeps a cell out of the context. Ask the assistant to change the page when you want it to edit cells.
+5. **Export:** `uv run marimo export html dialog.py -o dialog.html` and `uv run marimo export md dialog.py -o dialog.md`.
+6. **Tests:** `uv run playwright install chromium`, then `uv run pytest`.
+
+## 12. Acceptance tests
+
+### 12.1 Unit tests (notebook interface and agent mocked)
+
+1. Calling `prompt()` does not call the agent.
+2. **Run** calls the agent once, with every cell above the prompt in page order and no cell below it.
+3. Cells containing `ai:hide` are excluded.
+4. Each cell kind is represented as in section 6.2, and HTML tags are removed from code output.
+5. Variable injection follows section 6.4, including the undefined case.
+6. User tools follow section 7.3, including every error case.
+7. The answer cell is placed and replaced as in section 8.2.
+8. An answer containing `"""`, or ending with a backslash, produces valid Python.
+9. **Add code** follows section 5.5.
+10. Every truncation is at 2000 characters.
+11. The built-in tools are exactly `WebSearch` and `WebFetch`, and all eight page tools are present.
+12. `replace_in_cell` fails when `old` occurs zero times or more than once.
+13. `sub_cells` returns correct counts and changes only the given cells.
+14. `check_render` reports no leftovers for `$\epsilon>0$`, nor for `$$S_d=1\tag{8}$$` as its own paragraph. It reports a leftover for `\epsilon>0` with no delimiters.
+15. `run_python` returns standard output and the last expression, and leaves the kernel globals unchanged.
+16. `ANTHROPIC_API_KEY` is not passed to the agent.
+
+### 12.2 Integration test (live kernel, fake agent)
+
+When `SOLVEIT_FAKE_AGENT=1` is set, the agent call returns the following text instead of calling `query`:
+
+````
+fake answer
+```python
+x = 1
+```
+````
+
+The test does the following:
+
+1. Starts `marimo edit --headless --no-token --port <free port> <copy of dialog.py>` with `SOLVEIT_FAKE_AGENT=1`.
+2. Opens the notebook URL in headless Chromium using Playwright. A browser session must exist before the notebook can be found.
+3. Finds the notebook id with `marimo pair list`.
+4. Through `marimo pair execute --notebook <id> --file -`, runs all cells, then clicks **Run** in the first prompt cell using `ctx.set_ui_value(<button>, 1)` inside `async with cm.get_context() as ctx`.
+5. Checks that an answer cell containing `fake answer` sits directly below the prompt cell, both in code mode and in the saved file.
+6. Clicks **Run** again, and checks there is exactly one answer cell.
+7. Clicks **Add code**, and checks that a cell `x = 1` follows the answer cell.
+8. Calls `replace_in_cell` and `add_cell` against the live kernel, and checks the saved file.
+9. Runs `marimo export html` and `marimo export md`, and checks that both contain `fake answer`.
+
+### 12.3 Live check
+
+One real **Run** with only the Claude Code login available, which returns an answer. The result is reported to the user.
+
+The implementation is complete when every test in section 12 passes, and a fresh copy of the folder works by following the README alone.

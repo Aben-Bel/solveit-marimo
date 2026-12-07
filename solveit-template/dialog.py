@@ -1,0 +1,79 @@
+import marimo
+
+__generated_with = "0.26.1"
+app = marimo.App()
+
+
+@app.cell
+def _():
+    import marimo as mo
+    from solveit import prompt
+    return mo, prompt
+
+
+@app.cell
+def _(mo):
+    mo.md(r"""
+    ## 1. Understand the problem
+
+    *What is the unknown? What are the data? What is the condition? Draw a figure. Introduce notation. Restate the problem.*
+    """)
+    return
+
+
+@app.cell
+def _(prompt):
+    prompt("""Help me restate the problem.""")
+    return
+
+
+@app.cell
+def _(mo):
+    mo.md(r"""
+    ## 2. Make a plan
+
+    *A related problem? A simpler or partial problem? Work backwards? An auxiliary element? Split into parts? Are all the data used?*
+    """)
+    return
+
+
+@app.cell
+def _(prompt):
+    prompt("""""")
+    return
+
+
+@app.cell
+def _(mo):
+    mo.md(r"""
+    ## 3. Carry out the plan
+
+    *A few lines at a time. Check every output.*
+    """)
+    return
+
+
+@app.cell
+def _(prompt):
+    prompt("""""")
+    return
+
+
+@app.cell
+def _(mo):
+    mo.md(r"""
+    ## 4. Look back
+
+    *Check the result. Another method? Does it generalise? What was learned?*
+    """)
+    return
+
+
+@app.cell
+def _(prompt):
+    prompt("""""")
+    return
+
+
+if __name__ == "__main__":
+    app.run()

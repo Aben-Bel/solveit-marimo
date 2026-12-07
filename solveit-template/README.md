@@ -1,0 +1,45 @@
+# solveit-template
+
+## Purpose
+
+A marimo notebook for working through one problem with Claude, step by step, following Pólya's four phases: understand the problem, make a plan, carry out the plan, look back. Each prompt cell sends everything above it on the page to Claude, and the answer comes back as an editable markdown cell directly below the prompt.
+
+## Prerequisites
+
+- [`uv`](https://docs.astral.sh/uv/)
+- Claude Code, installed and logged in (`claude`, then `/login`). No API key is used: `ANTHROPIC_API_KEY` is removed from the environment the assistant runs in, so your Claude Code login is always used.
+
+## New problem
+
+```
+cp -r solveit-template my-problem && cd my-problem
+uv sync
+uv run marimo edit dialog.py
+```
+
+If `solveit-template` already has a `.venv` (for example after running the tests), run `rm -rf .venv` in `my-problem` before `uv sync`: a copied `.venv` still points at the template.
+
+## Usage
+
+- Work through the four headings (`## 1.` to `## 4.`) in order. Write the problem, notes and code above the prompt you run; the assistant sees every cell above it, including code output and earlier answers.
+- After editing a prompt's text, re-run the cell, then click **Run**. The answer appears directly below the prompt; running again replaces it.
+- Use **Add code** to turn the python code blocks of an answer into code cells (they are not run).
+- Edit or delete answers to steer the assistant; the context is rebuilt from the page on every **Run**.
+- `` $`var` `` in a prompt sends the value of the variable `var`.
+- `` &`fn` `` (or `` &`[f, g]` ``) gives the assistant a function as a tool. Every parameter needs a type hint of `int`, `float`, `str` or `bool`, and the function needs a docstring.
+- Put `ai:hide` anywhere in a cell (for example in a comment) to keep it out of the context.
+- Ask the assistant to change the page when you want it to edit cells.
+
+## Export
+
+```
+uv run marimo export html dialog.py -o dialog.html
+uv run marimo export md dialog.py -o dialog.md
+```
+
+## Tests
+
+```
+uv run playwright install chromium
+uv run pytest
+```
