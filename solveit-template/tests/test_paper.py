@@ -92,7 +92,7 @@ async def test_annotate_answer_goes_below_with_run_details(page, agent):
     below = page.cells[page.index(a.id) + 1].code
     assert solveit.cell_kind(below) == "answer"
     assert solveit.note_text(below) == "the answer"
-    assert "<details><summary>Run details</summary>" in md_value(below)
+    assert "<details><summary>Run details" in md_value(below)
 
 
 def test_earlier_annotate_cells_are_described():

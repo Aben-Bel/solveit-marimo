@@ -154,15 +154,18 @@ def test_live_kernel_flow(notebook):
     i = [cid for cid, _ in cells].index(prompt_id)
     assert "<!-- ai:answer -->" in cells[i + 1][1]
     # Run details come last, collapsed, with nothing after them (guard for stray trailing text)
-    m = re.search(r'<details><summary>Run details</summary><ul><li>Sent: 2 cells, \d+ characters'
-                  r'</li><li>Exact text sent: (__marimo__/solveit/sent-\w+\.md)</li>'
-                  r'<li>Tool calls: none</li><li>Duration: \d+\.\d s</li></ul></details>"""\)'
-                  r'\.callout\("info"\)$',
+    m = re.search(r'<details><summary>Run details · 0 tool calls · \d+\.\d s</summary><ul>'
+                  r'<li>Sent: 2 cells, \d+ characters</li>'
+                  r'<li>Exact text sent: (__marimo__/solveit/sent-\w+\.md)</li>'
+                  r'<li>Full trace: (__marimo__/solveit/trace-\w+\.json)</li>'
+                  r'<li>Tool calls: none</li></ul></details>"""\)\.callout\("info"\)$',
                   cells[i + 1][1].rstrip())
     assert m, cells[i + 1][1]
     sent = (nb.folder / m.group(1)).read_text()                 # the exact request, on disk
     assert sent.startswith("# System prompt\n\nAnswer the latest prompt directly.")
     assert sent.rstrip().endswith("## current prompt\nHelp me restate the problem.")
+    trace = json.loads((nb.folder / m.group(2)).read_text())     # the full trace, on disk
+    assert trace["answer"].startswith("fake answer") and trace["steps"] == []
 
     def file_answer_below():
         saved = saved_cells(nb.path)

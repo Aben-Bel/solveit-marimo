@@ -1,6 +1,7 @@
 """Live progress while the agent works, and Add code asking Claude when the answer has no code."""
 
 import ast
+import re
 import asyncio
 
 import pytest
@@ -33,19 +34,21 @@ def tool_use(id_, name, args):
     return AssistantMessage(content=[ToolUseBlock(id=id_, name=name, input=args)], model="m")
 
 
+def tool_result(id_, content, is_error=False):
+    from claude_agent_sdk import ToolResultBlock, UserMessage
+    return UserMessage(content=[ToolResultBlock(tool_use_id=id_, content=content, is_error=is_error)])
+
+
 def status_cells(page):
     return [c for c in page.cells if solveit.CODE_STATUS in c.code]
 
 
 # ---------------------------------------------------------------- Progress
 
-def test_step_lines():
-    assert solveit._step("WebSearch", {"query": "abcd  matrix"}) == "searching the web: abcd matrix"
-    assert solveit._step("WebFetch", {"url": "https://x.org"}) == "reading https://x.org"
-    assert solveit._step("read_cell", {"i": 3}) == "read_cell(i=3)"
-    assert solveit._step("find_cells", {"pattern": "a`b"}) == "find_cells(pattern=\"a'b\")"
-    long = solveit._step("run_python", {"code": "x" * 200})
-    assert len(long) == 80 and long.endswith("…")
+def text_message(text, parent=None):
+    from claude_agent_sdk import AssistantMessage, TextBlock
+    return AssistantMessage(content=[TextBlock(text=text)], model="claude-test",
+                            parent_tool_use_id=parent)
 
 
 def test_progress_render(monkeypatch):
@@ -54,32 +57,52 @@ def test_progress_render(monkeypatch):
     p = solveit.Progress()
     assert p.render() == "_thinking… 0 s_"
     clock[0] = 112.7
-    p.step("read_cell", {"i": 1})
-    p.event({"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "a<b"}})
-    assert p.render() == "_thinking… 12 s_\n\n- `read_cell(i=1)`\n\n> a&lt;b"
+    p.add_text("Let me check cell 0.")
+    p.calls.append(["read_cell", {"i": 0}, ""])
+    p.step(0, [(0, "abcd", "a = 1")])
+    out = p.render()
+    assert out.startswith("_thinking… 12 s_\n\n<ol><li><em>Claude:</em> Let me check cell 0.</li>")
+    assert '→ <a href="#cell-abcd">cell 0: a = 1</a>' in out
+    assert "(waiting for the result)" in out                           # result not back yet
+    p.calls[0][2] = "a = 1\n## output\n"
     p.event({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hel"}})
     p.event({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "lo"}})
-    assert p.render().endswith("- `read_cell(i=1)`\n\nHello")      # text replaces the thought
+    out = p.render()
+    assert "<pre>a = 1&#10;## output&#10;</pre>" in out and out.endswith("</ol>\n\nHello")
     p.event({"type": "message_start"})
-    assert "Hello" not in p.render()                                  # a new message starts over
-    for i in range(10):
-        p.step("read_cell", {"i": i})
-    lines = p.render().splitlines()
-    assert "- … 3 earlier" in lines and lines[-1] == "- `read_cell(i=9)`"
-    assert sum(line.startswith("- `") for line in lines) == solveit.STEPS
+    assert not p.render().endswith("Hello")                            # a new message starts over
+    p.add_text("Hello world")
+    p.finish("Hello world")                                            # the answer is not a step
+    assert [e[0] for e in p.events] == ["text", "tool"]
 
 
-async def test_ask_streams_into_progress(agent):
+async def test_ask_records_every_step(agent, page):
+    page.cells += [FakeCell("a = 1"), FakeCell('mo.md(r"""<!-- paper: u -->\n# Title""")')]
     agent.before = [message_start(), text_delta("Let me "), text_delta("sub", parent="t0"),
-                    tool_use("t1", "mcp__page__read_cell", {"i": 2}),
-                    message_start(), text_delta("The answer")]
+                    text_message("Let me look."), text_message("subagent talk", parent="t0"),
+                    tool_use("t1", "mcp__page__check_render", {"indices": [0, 1, 9]}),
+                    tool_result("t1", "0: ok"),
+                    message_start(), text_delta("The answer"), text_message("the answer")]
     progress = solveit.Progress()
     calls = []
     assert await solveit.ask("ctx", calls=calls, progress=progress) == "the answer"
     assert agent.calls[0].options.include_partial_messages is True
-    assert progress.steps == ["read_cell(i=2)"] and progress.text == "The answer"
-    assert calls == [["read_cell", {"i": 2}, ""]]
+    a, b = page.cells[0].id, page.cells[1].id
+    assert progress.events == [("text", "Let me look."),
+                               ("tool", 0, [(0, a, "a = 1"), (1, b, "# Title")])]  # 9: no cell
+    assert calls == [["check_render", {"indices": [0, 1, 9]}, "0: ok"]]
+    assert progress.meta["model"] == "claude-test" and progress.meta["turns"] == 1
+    assert progress.text == ""
     assert await solveit.ask("ctx") == "the answer"                  # progress is optional
+
+
+def test_cell_refs_only_for_cell_arguments(page):
+    page.cells += [FakeCell("a = 1")]
+    assert solveit.cell_refs("WebSearch", {"query": "x"}) == []
+    assert solveit.cell_refs("read_cell", {"i": True}) == []
+    assert solveit.cell_refs("read_cell", {"i": 5}) == []
+    assert solveit.cell_refs("sub_cells", {"indices": []}) == []
+    assert solveit.cell_refs("add_cell", {"after": 0}) == [(0, page.cells[0].id, "a = 1")]
 
 
 async def test_run_shows_progress_then_answer(page, agent, monkeypatch):
@@ -88,21 +111,48 @@ async def test_run_shows_progress_then_answer(page, agent, monkeypatch):
     seen = []
 
     async def slow(context, user_fns=(), calls=None, system_prompt=None, progress=None):
-        progress.step("WebSearch", {"query": "q"})
+        progress.add_text("Searching first.")
+        calls.append(["WebSearch", {"query": "q"}, "found it"])
+        progress.calls = calls
+        progress.step(0)
         progress.event({"type": "content_block_delta",
                         "delta": {"type": "text_delta", "text": "partial"}})
         for _ in range(50):
             await asyncio.sleep(0.01)
             seen.append(md_value(page.cells[1].code))
+        progress.meta.update(turns=2, cost=0.0123, model="claude-test",
+                             usage={"input_tokens": 10, "cache_read_input_tokens": 1000,
+                                    "output_tokens": 20})
         return "final"
 
     monkeypatch.setattr(solveit, "ask", slow)
     await solveit.run_prompt(p.id)
-    assert any("`searching the web: q`" in s and s.endswith("partial") for s in seen)
+    assert any("Searching first." in s and "found it" in s and s.endswith("partial") for s in seen)
     assert all(s.startswith(solveit.MARK + "\n_thinking… ") for s in seen)
-    final = solveit.note_text(page.cells[1].code)
-    assert final == "final" and "thinking" not in md_value(page.cells[1].code)
+    final = md_value(page.cells[1].code)
+    assert solveit.note_text(page.cells[1].code) == "final" and "thinking" not in final
+    assert re.search(r"Run details · 2 turns · 1 tool calls · \d+\.\d s · claude-test · "
+                     r"1,010 tokens in, 20 out · USD 0\.012</summary>", final), final
+    assert "<em>Claude:</em> Searching first." in final                # the steps stay in the answer
     assert len(page.cells) == 2
+
+
+async def test_run_saves_the_full_trace(page, agent, tmp_path):
+    import json
+    page.cells.append(FakeCell("a = 1"))
+    p = add_prompt(page, "go")
+    solveit._prompts[p.id] = ("go", None, None, str(tmp_path / "dialog.py"))
+    agent.before = [text_message("Checking."), tool_use("t1", "mcp__page__read_cell", {"i": 0}),
+                    tool_result("t1", "x" * 5000)]
+    await solveit.run_prompt(p.id)
+    data = json.loads((tmp_path / "__marimo__" / "solveit" / f"trace-{p.id}.json").read_text())
+    assert data["answer"] == "the answer"
+    assert data["steps"][0] == {"text": "Checking."}
+    assert data["steps"][1]["tool"] == "read_cell" and data["steps"][1]["result"] == "x" * 5000
+    assert data["steps"][1]["cells"] == [{"index": 0, "id": page.cells[0].id, "first_line": "a = 1"}]
+    details = md_value(page.cells[page.index(p.id) + 1].code)
+    assert f"Full trace: __marimo__/solveit/trace-{p.id}.json" in details
+    assert "x" * 2000 in details and "x" * 2001 not in details        # inline result is capped
 
 
 async def test_progress_stops_when_the_cell_is_gone(page, agent, monkeypatch, capsys):

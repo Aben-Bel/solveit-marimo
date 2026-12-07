@@ -37,6 +37,7 @@ from claude_agent_sdk import (
     ClaudeAgentOptions,
     ResultMessage,
     StreamEvent,
+    TextBlock,
     ToolResultBlock,
     ToolUseBlock,
     UserMessage,
@@ -49,10 +50,8 @@ LIMIT = 2000
 MARK = "<!-- ai:answer -->"
 THINKING = "thinking…"   # first word of the progress line while Run works
 TICK = 1.0               # seconds between progress updates
-STEPS = 8                # tool calls shown in the progress line
 FAKE_ANSWER = "fake answer\n```python\nx = 1\n```"
 BUILTIN_TOOLS = ["WebSearch", "WebFetch"]
-TOOL_TYPES = (int, float, str, bool)
 CONTEXT_RULE = ("Context is only the cells above the prompt. Cells below exist but are not sent, "
                 "so never call something missing because it is not above.")
 MATH_RULE = "Both $...$ and \\(...\\) render in marimo. Never call either one wrong."
@@ -102,9 +101,11 @@ ANNOTATE_PROMPT = "\n".join([
 ])
 ANNOTATE_DEFAULT = "Annotate the excerpt directly above."
 PROMPT_FUNCS = ("prompt", "annotate")
-DETAILS_OPEN = "<details><summary>Run details</summary>"
-DETAILS_RE = re.compile(r"\s*<details><summary>Run details</summary>.*?</details>", re.S)
-PREVIEW = 200
+# The Run details block is one line of HTML at the end of an answer; it nests <details>,
+# so it runs from its opening tag to the last </details> on that line.
+DETAILS_RE = re.compile(r"\s*<details><summary>Run details[^\n]*</details>")
+CELL_ARGS = {"read_cell": "i", "replace_in_cell": "i", "delete_cell": "i", "add_cell": "after",
+             "sub_cells": "indices", "check_render": "indices"}   # page-tool args naming cells
 PAPER_RE = re.compile(r"\s*<!-- paper: (\S+) -->\n?")
 STATUS = "<!-- load_paper ai:hide -->"
 CODE_STATUS = "<!-- add_code ai:hide -->"
@@ -406,33 +407,82 @@ def tool_names(text):
     return list(dict.fromkeys(names))
 
 
-def user_tool(name, fn):
-    """Wrap a global function as an agent tool, checking its type hints and docstring."""
-    if not inspect.isfunction(fn):
-        raise ValueError(f"`{name}` is not a function")
-    doc = inspect.getdoc(fn)
-    if not doc:
-        raise ValueError(f"function `{name}` needs a docstring")
+def _param_type(fn, p):
+    """Return the type hint of parameter p of fn, or Any when it has none or it cannot be read."""
     try:
         hints = typing.get_type_hints(fn)
-    except Exception as e:
-        raise ValueError(f"function `{name}` has unresolvable type hints: {e}") from e
-    schema = {}
-    for p in inspect.signature(fn).parameters.values():
-        if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) or hints.get(p.name) not in TOOL_TYPES:
-            raise ValueError(f"parameter `{p.name}` of `{name}` needs a type hint of "
-                             "int, float, str or bool")
-        schema[p.name] = hints[p.name]
+    except Exception:
+        hints = {}
+    hint = hints.get(p.name, p.annotation)
+    return typing.Any if hint is p.empty or isinstance(hint, str) else hint
+
+
+def _field(hint):
+    """Return (JSON schema, pydantic adapter or None) for a type hint; None when it has no data form."""
+    from pydantic import TypeAdapter
+    try:
+        adapter = TypeAdapter(hint)
+        return adapter.json_schema(), adapter
+    except Exception:
+        name = getattr(hint, "__name__", repr(hint))
+        return {"description": f"a Python {name}; it has no data form, send its closest plain data"}, None
+
+
+def user_tool(name, fn):
+    """Wrap any global function as an agent tool: its signature becomes the input schema."""
+    if not callable(fn) or isinstance(fn, type):
+        raise ValueError(f"`{name}` is not a function")
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"cannot read the parameters of `{name}`: {e}") from e
+    props, required, adapters, defs = {}, [], {}, {}
+    for p in sig.parameters.values():
+        hint = _param_type(fn, p)
+        if p.kind == p.VAR_POSITIONAL:
+            hint = list[hint]
+        elif p.kind == p.VAR_KEYWORD:
+            hint = dict[str, hint]
+        schema, adapters[p.name] = _field(hint)
+        defs.update(schema.pop("$defs", {}))
+        props[p.name] = schema
+        if p.default is p.empty and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
+            required.append(p.name)
+    input_schema = {"type": "object", "properties": props, "required": required}
+    if defs:
+        input_schema["$defs"] = defs
+    doc = inspect.getdoc(fn) or f"Python function {name}{sig}"
 
     async def handler(args):
-        """Call the user function and return its result as text."""
+        """Convert Claude's arguments to the declared types, call the function, return text."""
+        values = {}
+        for k, v in args.items():
+            try:
+                values[k] = adapters[k].validate_python(v) if adapters.get(k) else v
+            except Exception as e:
+                return _reply(f"invalid arguments for {name}{sig}: `{k}`: {e}")
+        positional, keywords = [], {}
+        for p in sig.parameters.values():
+            if p.name not in values:
+                continue
+            if p.kind == p.POSITIONAL_ONLY:
+                positional.append(values[p.name])
+            elif p.kind == p.VAR_POSITIONAL:
+                positional += list(values[p.name])
+            elif p.kind == p.VAR_KEYWORD:
+                keywords.update(values[p.name])
+            else:
+                keywords[p.name] = values[p.name]
         try:
-            result = str(fn(**args))
+            result = fn(*positional, **keywords)
+            if inspect.isawaitable(result):
+                result = await result
+            result = str(result)
         except Exception as e:
             result = f"{type(e).__name__}: {e}"
         return _reply(result)
 
-    return tool(name, doc, schema)(handler)
+    return tool(name, doc, input_schema)(handler)
 
 
 def user_tools(text, env):
@@ -517,69 +567,140 @@ def _esc(text):
     return html.escape(str(text)).replace("\r", "").replace("\n", " \u23ce ")
 
 
-def run_details(sent, calls, seconds, saved=None):
-    """Return the collapsed Run details block: what was sent, each tool call, the duration."""
+def _pre(text):
+    """Escape text for a <pre> block that must stay on one line of HTML."""
+    return (html.escape(str(text)).replace("\r", "").replace("\n", "&#10;")
+            .replace("$", "&#36;"))
+
+
+def _first_line(cell):
+    """Return the first non-empty line a reader sees in cell (its text, not its wrapper)."""
+    kind = cell_kind(cell.code)
+    text = note_text(cell.code) if kind in ("answer", "excerpt", "note") else (
+        prompt_text(cell.code) if kind == "prompt" else cell.code)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("<!--")]
+    return lines[0] if lines else ""
+
+
+def cell_refs(name, args):
+    """Return (index, cell id, first line) for each cell a page-tool call names, as the page is now."""
+    key = CELL_ARGS.get(name)
+    value = args.get(key) if key and isinstance(args, dict) else None
+    indices = value if isinstance(value, list) else [value]
+    try:
+        cells = _cells(_context())
+    except Exception:
+        return []
+    return [(i, cells[i].id, _first_line(cells[i])) for i in indices
+            if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(cells)]
+
+
+def _steps_html(events, calls):
+    """Return the agent's steps as one line of HTML: its text, and each tool call (folded result)."""
+    items = []
+    for event in events:
+        if event[0] == "text":
+            items.append(f"<li><em>Claude:</em> {_esc(event[1][:LIMIT])}</li>")
+            continue
+        name, args, result = calls[event[1]]
+        call = f"{name}({json.dumps(args, ensure_ascii=False)})"
+        links = "".join(f' \u2192 <a href="#cell-{_esc(cid)}">cell {i}: {_esc(line[:60])}</a>'
+                        for i, cid, line in event[2])
+        body = _pre(result[:LIMIT]) if result else "(waiting for the result)"
+        items.append(f"<li><details><summary><code>{_esc(call)}</code>{links}</summary>"
+                     f"<pre>{body}</pre></details></li>")
+    return "<ol>" + "".join(items) + "</ol>" if items else ""
+
+
+def _summary(calls, seconds, meta):
+    """Return the one-line summary of a Run: turns, tool calls, time, model, tokens, cost."""
+    parts = ["Run details"]
+    if meta.get("turns"):
+        parts.append(f"{meta['turns']} turns")
+    parts += [f"{len(calls)} tool calls", f"{seconds:.1f} s"]
+    if meta.get("model"):
+        parts.append(meta["model"])
+    usage = meta.get("usage") or {}
+    if usage:
+        sent = sum(usage.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens",
+                                                "cache_read_input_tokens"))
+        parts.append(f"{sent:,} tokens in, {usage.get('output_tokens') or 0:,} out")
+    if meta.get("cost") is not None:
+        parts.append(f"USD {meta['cost']:.3f}")
+    return " \u00b7 ".join(parts)
+
+
+def run_details(sent, calls, seconds, saved=None, progress=None, trace=None):
+    """Return the collapsed Run details block: totals, what was sent, and every step in order."""
     items = [f"Sent: {sent[0]} cells, {sent[1]} characters" if sent
              else "Sent: nothing (the agent was not called)"]
     if saved:
         items.append(f"Exact text sent: {_esc(saved)}")
-    for name, args, result in calls:
-        call = f"{name}({json.dumps(args, ensure_ascii=False)})"
-        items.append(f"<code>{_esc(call)}</code> \u2192 <code>{_esc(result[:PREVIEW])}</code>")
+    if trace:
+        items.append(f"Full trace: {_esc(trace)}")
     if not calls:
         items.append("Tool calls: none")
-    items.append(f"Duration: {seconds:.1f} s")
-    return DETAILS_OPEN + "<ul>" + "".join(f"<li>{i}</li>" for i in items) + "</ul></details>"
-
-
-def _step(name, args):
-    """Describe one tool call in a short line for the progress display."""
-    if name == "WebSearch":
-        text = f"searching the web: {args.get('query', '')}"
-    elif name == "WebFetch":
-        text = f"reading {args.get('url', '')}"
-    else:
-        shown = ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in args.items())
-        text = f"{name}({shown})"
-    text = _squash(text).replace("`", "'")
-    return text if len(text) <= 80 else text[:79] + "\u2026"
+    events = progress.events if progress is not None else [("tool", k, []) for k in range(len(calls))]
+    meta = progress.meta if progress is not None else {}
+    return (f"<details><summary>{_esc(_summary(calls, seconds, meta))}</summary><ul>"
+            + "".join(f"<li>{i}</li>" for i in items) + "</ul>"
+            + _steps_html(events, calls) + "</details>")
 
 
 class Progress:
-    """What the agent is doing while it works: elapsed time, tool calls, streamed text."""
+    """Everything the agent does in a Run, in order: its text, tool calls with results, totals."""
 
     def __init__(self, label=THINKING):
         """Start the clock; label is the first word of the progress line."""
         self.label, self.start = label, time.monotonic()
-        self.steps, self.thought, self.text = [], "", ""
+        self.calls = []      # [name, args, result] per tool call (shared with ask)
+        self.events = []     # ("text", text) or ("tool", index into calls, cell refs)
+        self.text = ""       # the message being streamed now
+        self.meta = {}       # model, turns, usage, cost
 
-    def step(self, name, args):
-        """Record a tool call."""
-        self.steps.append(_step(name, args))
+    def add_text(self, text):
+        """Record a finished piece of the agent's text; the stream starts over."""
+        if text.strip():
+            self.events.append(("text", text.strip()))
+        self.text = ""
+
+    def step(self, index, refs=()):
+        """Record tool call number index, with the cells it names."""
+        self.events.append(("tool", index, list(refs)))
 
     def event(self, event):
-        """Take one raw API stream event: a new message clears the streamed text."""
+        """Take one raw API stream event: text deltas build the message being written."""
         if event.get("type") == "message_start":
-            self.thought = self.text = ""
+            self.text = ""
         elif event.get("type") == "content_block_delta":
             delta = event.get("delta") or {}
             if delta.get("type") == "text_delta":
                 self.text += delta.get("text", "")
-            elif delta.get("type") == "thinking_delta":
-                self.thought += delta.get("thinking", "")
+
+    def finish(self, answer):
+        """Drop the final text from the steps when it is the answer itself."""
+        if self.events and self.events[-1] == ("text", answer.strip()):
+            self.events.pop()
+        self.text = ""
 
     def render(self):
-        """Return the progress as markdown."""
+        """Return the progress as markdown: time, every step so far, the text being written."""
         parts = [f"_{self.label} {int(time.monotonic() - self.start)} s_"]
-        if self.steps:
-            more = len(self.steps) - STEPS
-            parts.append("\n".join(([f"- \u2026 {more} earlier"] if more > 0 else [])
-                                   + [f"- `{s}`" for s in self.steps[-STEPS:]]))
-        if self.thought and not self.text:
-            parts.append("> " + html.escape(_squash(self.thought)[-300:], quote=False))
+        steps = _steps_html(self.events, self.calls)
+        if steps:
+            parts.append(steps)
         if self.text:
             parts.append(self.text)
         return "\n\n".join(parts)
+
+    def record(self):
+        """Return the full trace as plain data (untruncated), for the trace file."""
+        steps = [{"text": e[1]} if e[0] == "text" else
+                 {"tool": self.calls[e[1]][0], "args": self.calls[e[1]][1],
+                  "result": self.calls[e[1]][2],
+                  "cells": [{"index": i, "id": c, "first_line": ln} for i, c, ln in e[2]]}
+                 for e in self.events]
+        return {"meta": self.meta, "steps": steps}
 
 
 async def _show_progress(write, progress, last, stop):
@@ -611,29 +732,42 @@ async def _showing(write, progress):
         await task
 
 
-def save_sent(cell_id, system, tools, context):
-    """Save the exact request of a Run next to the notebook; return the path or why it failed."""
+def _save(cell_id, name, text):
+    """Write text to SENT_DIR/name next to the notebook of cell_id; return the path or why not."""
     filename = _prompts[cell_id][3]
     if not filename:
         return None
     try:
         root = os.path.dirname(os.path.abspath(filename))
-        path = os.path.join(root, SENT_DIR, f"sent-{cell_id}.md")
+        path = os.path.join(root, SENT_DIR, name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        names = BUILTIN_TOOLS + list(PAGE_TOOLS) + [t.name for t in tools]
         with open(path, "w", encoding="utf-8") as f:
-            f.write(f"# System prompt\n\n{system}\n\n# Tools\n\n{', '.join(names)}\n\n"
-                    f"# Message\n\n{context}\n")
+            f.write(text)
         return os.path.relpath(path, root)
     except OSError as e:
         return f"not saved ({e})"
 
 
+def save_sent(cell_id, system, tools, context):
+    """Save the exact request of a Run next to the notebook; return the path or why it failed."""
+    names = BUILTIN_TOOLS + list(PAGE_TOOLS) + [t.name for t in tools]
+    return _save(cell_id, f"sent-{cell_id}.md",
+                 f"# System prompt\n\n{system}\n\n# Tools\n\n{', '.join(names)}\n\n"
+                 f"# Message\n\n{context}\n")
+
+
+def save_trace(cell_id, progress, answer):
+    """Save the full trace of a Run (every step, untruncated) as JSON next to the notebook."""
+    data = progress.record() | {"answer": answer}
+    return _save(cell_id, f"trace-{cell_id}.json",
+                 json.dumps(data, ensure_ascii=False, indent=1, default=str) + "\n")
+
+
 async def run_prompt(cell_id):
     """Run the prompt in cell_id: live progress, context, agent call, answer and Run details."""
-    start, sent, calls, saved = time.monotonic(), None, [], None
+    start, sent, calls, saved, progress = time.monotonic(), None, [], None, Progress()
     try:
-        async with _showing(lambda t: write_answer(cell_id, t), Progress()) as progress:
+        async with _showing(lambda t: write_answer(cell_id, t), progress):
             ctx = _context()
             text, kind = _prompts[cell_id][0], _kinds.get(cell_id, "prompt")
             context = build_context(ctx, cell_id, text, kind)
@@ -644,7 +778,8 @@ async def run_prompt(cell_id):
             answer = await ask(context, tools, calls, system, progress)
     except Exception as e:
         answer = f"**Error:** {e}"
-    details = run_details(sent, calls, time.monotonic() - start, saved)
+    trace = save_trace(cell_id, progress, answer) if sent else None
+    details = run_details(sent, calls, time.monotonic() - start, saved, progress, trace)
     await write_answer(cell_id, f"{answer.rstrip()}\n\n{details}")
 
 
@@ -1170,15 +1305,23 @@ async def ask(context, user_fns=(), calls=None, system_prompt=SYSTEM_PROMPT, pro
         return FAKE_ANSWER
     os.environ.pop("ANTHROPIC_API_KEY", None)  # the SDK passes os.environ on; use the login
     answer, pending = "", {}
+    if progress is not None:
+        progress.calls = calls
     options = agent_options(list(user_fns), system_prompt)
     async for message in query(prompt=context, options=options):
         if isinstance(message, AssistantMessage):
+            top = message.parent_tool_use_id is None
+            if progress is not None and message.model:
+                progress.meta.setdefault("model", message.model)
             for block in message.content:
+                if isinstance(block, TextBlock) and progress is not None and top:
+                    progress.add_text(block.text)
                 if isinstance(block, ToolUseBlock):
+                    name = _tool_name(block.name)
                     pending[block.id] = len(calls)
-                    calls.append([_tool_name(block.name), block.input, ""])
+                    calls.append([name, block.input, ""])
                     if progress is not None:
-                        progress.step(_tool_name(block.name), block.input)
+                        progress.step(len(calls) - 1, cell_refs(name, block.input))
         elif isinstance(message, StreamEvent):
             if progress is not None and message.parent_tool_use_id is None:
                 progress.event(message.event)
@@ -1190,4 +1333,8 @@ async def ask(context, user_fns=(), calls=None, system_prompt=SYSTEM_PROMPT, pro
             if message.is_error:
                 raise RuntimeError(message.result or "the agent returned an error")
             answer = message.result or ""
+            if progress is not None:
+                progress.meta.update(turns=message.num_turns, cost=message.total_cost_usd,
+                                     usage=message.usage or {})
+                progress.finish(answer)
     return answer

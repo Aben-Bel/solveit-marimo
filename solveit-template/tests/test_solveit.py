@@ -239,8 +239,11 @@ async def test_user_tool_schema_description_and_results():
     tools = {t.name: t for t in solveit.user_tools("&`[area, shout]` &`boom` &`huge`", env)}
     assert set(tools) == {"area", "shout", "boom", "huge"}
     assert tools["area"].description == "Area of a w by h rectangle."
-    assert tools["area"].input_schema == {"w": float, "h": float}
-    assert tools["shout"].input_schema == {"s": str, "n": int, "loud": bool}
+    assert tools["area"].input_schema == {
+        "type": "object", "required": ["w", "h"],
+        "properties": {"w": {"type": "number"}, "h": {"type": "number"}}}
+    assert tools["shout"].input_schema["properties"] == {
+        "s": {"type": "string"}, "n": {"type": "integer"}, "loud": {"type": "boolean"}}
     text = lambda r: r["content"][0]["text"]  # noqa: E731
     assert text(await tools["area"].handler({"w": 2.0, "h": 3.5})) == "7.0"
     assert text(await tools["shout"].handler({"s": "ab", "n": 2, "loud": True})) == "ABAB"
@@ -252,10 +255,7 @@ async def test_user_tool_schema_description_and_results():
 @pytest.mark.parametrize("prompt_text, env, message", [
     ("&`ghost`", {}, "`ghost` is not defined"),
     ("&`v`", {"v": 3}, "`v` is not a function"),
-    ("&`no_doc`", {"no_doc": no_doc}, "needs a docstring"),
-    ("&`no_hint`", {"no_hint": no_hint}, "parameter `x` of `no_hint` needs a type hint"),
-    ("&`bad_hint`", {"bad_hint": bad_hint}, "parameter `x` of `bad_hint` needs a type hint"),
-    ("&`star`", {"star": star}, "parameter `xs` of `star` needs a type hint"),
+    ("&`cls`", {"cls": dict}, "`cls` is not a function"),
     ("&`[area, ghost]`", {"area": area}, "`ghost` is not defined"),
 ])
 async def test_user_tool_errors_skip_agent(page, agent, prompt_text, env, message):
@@ -590,7 +590,7 @@ def tool_result(id_, content, is_error=False):
 
 
 def details_of(code):
-    m = re.search(r"<details><summary>Run details</summary>.*?</details>", md_value(code), re.S)
+    m = re.search(r"<details><summary>Run details[^\n]*</details>", md_value(code))
     assert m, code
     return m.group(0)
 
@@ -614,11 +614,16 @@ async def test_run_details_block(page, agent):
     assert "<details open" not in details                          # collapsed
     context = agent.calls[0].prompt
     assert f"Sent: 2 cells, {len(context)} characters" in details   # ai:hide and below not counted
-    assert ("<code>read_cell({&quot;i&quot;: 0})</code> → <code>" + "R" * 200 + "</code>") in details
-    assert "R" * 201 not in details
-    assert ("<code>WebSearch({&quot;query&quot;: &quot;domino tilings&quot;})</code> → "
-            "<code>error: search results</code>") in details
-    assert re.search(r"Duration: \d+\.\d s", details)
+    a = page.cells[0].id
+    assert (f'<li><details><summary><code>read_cell({{&quot;i&quot;: 0}})</code> → '
+            f'<a href="#cell-{a}">cell 0: a = 1</a></summary><pre>{"R" * 500}</pre></details></li>'
+            ) in details                                              # full result, folded, linked
+    assert ("<li><details><summary><code>WebSearch({&quot;query&quot;: &quot;domino tilings&quot;})"
+            "</code></summary><pre>error: search results</pre></details></li>") in details
+    assert details.index("read_cell") < details.index("WebSearch")      # in the order they ran
+    assert re.search(r"<summary>Run details · 1 turns · 2 tool calls · \d+\.\d s · m</summary>",
+                     details), details
+    assert "\n" not in details
 
 
 async def test_run_details_without_tool_calls(page, agent):
@@ -657,7 +662,8 @@ async def test_run_details_escape_hostile_results(page, agent):
     code = answer_cells(page)[0].code
     details = details_of(code)
     assert "\n" not in details                                       # one HTML line, one block
-    assert details.count("</details>") == 1
+    assert details.count("</details>") == 2                           # the block and one tool call
+    assert "&lt;/details&gt;" in details                             # the result's tag is escaped
     assert solveit.note_text(code) == agent.answer
     html_out = solveit.mo.md(md_value(code)).text
     assert html_out.count("<marimo-tex") == 0                        # $x$ in a result is not math

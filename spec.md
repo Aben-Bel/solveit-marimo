@@ -89,7 +89,7 @@ On any error, nothing is inserted: a status note `**load_paper failed:** <messag
 
 7.2 **Built-in tools** are restricted to `WebSearch` and `WebFetch`.
 
-7.3 **User tools.** Every parameter of an exposed function must have a type hint of `int`, `float`, `str` or `bool`, and the function must have a docstring. The tool's input schema is built from the type hints, and its description is the docstring. The tool returns `str(result)`, or the text of the exception if the function raises one, truncated to 2000 characters. If a named function does not exist, or does not meet these conditions, the answer cell shows `**Error:** <message>` and the agent is not called.
+7.3 **User tools.** Any Python function named with `` &`fn` `` becomes a tool; solveit does not restrict types. The function's signature becomes the tool's JSON input schema, built per parameter with pydantic: any type hint with a data form works (numbers, strings, booleans, `list[...]`, `dict[...]`, `tuple`, `Optional`, `Literal`, enums, dataclasses, nested types; shared nested types go in `$defs`). A parameter with no hint, or a hint that cannot be resolved, accepts any value. A type with no data form (a live Python object) is described as such and receives the plain data Claude sends. `*args` becomes a list and `**kwargs` a dict; positional-only parameters are passed by position; parameters with defaults are optional. Claude's arguments are converted to the declared types before the call; a value that does not fit is not raised but returned to Claude as `invalid arguments for <name><signature>: `<param>`: <reason>`. Async functions are awaited. The description is the docstring, or `Python function <name><signature>` without one. The tool returns `str(result)`, or the text of the exception if the function raises one, truncated to 2000 characters. Claude can send only JSON data, never live objects from the notebook. If a named name does not exist, or is not a function (a class or a value), the answer cell shows `**Error:** <message>` and the agent is not called.
 
 7.4 **Page tools** are always available. A cell is addressed by its index on the page. Every result is truncated to 2000 characters.
 
@@ -136,7 +136,7 @@ After changing a cell, a page tool re-runs that cell. `read_cell` and `find_cell
 
 The annotation prompt has no small-step rule: annotating the whole excerpt is the step the user asked for.
 
-7.8 **Live progress.** The query sets `include_partial_messages=True`. While the agent works, the progress text is: the label and the whole seconds elapsed (`_thinking… 12 s_`); one line per tool call (the last 8, with a count of earlier ones; web searches and fetches in words, page and user tools as `name(arg=value)`, each at most 80 characters); then the text the agent is writing in its current message, streamed. Before any text arrives, the last 300 characters of its thinking are shown as a quote, if the stream has any. Stream events from subagents are ignored. The display is updated only when it changed, and stops before the final answer is written. If the cell cannot be written (for example it was deleted), the display stops and the final write reports the problem.
+7.8 **Live progress.** The query sets `include_partial_messages=True`. While the agent works, the answer cell shows: the label and the whole seconds elapsed (`_thinking… 12 s_`); then every step so far, in order, as one numbered list (section 8.4: the agent's text between tool calls, and each tool call with its result folded, `(waiting for the result)` until it arrives, and links to the cells it names); then the text of the message being written, streamed. Thinking is not shown. Stream events and text from subagents are ignored. The display is updated only when it changed, and stops before the final answer is written. If the cell cannot be written (for example it was deleted), the display stops and the final write reports the problem.
 
 ## 8. Answer cell
 
@@ -155,18 +155,16 @@ The answer's output is a blue callout: the source ends with `.callout("info")` (
 
 8.3 After it is written, the answer cell is run.
 
-8.4 **Run details.** After the answer (separated by a blank line), the answer cell ends with a collapsed block:
+8.4 **Run details.** After the answer (separated by a blank line), the answer cell ends with one collapsed block, on one line of HTML. It shows everything the agent's message stream gave us, so the reader can see how the answer was reached and repeat the steps:
 
-```html
-<details><summary>Run details</summary><ul><li>Sent: <n> cells, <m> characters</li><li><code>name({args})</code> → <code><result></code></li>…<li>Duration: <s> s</li></ul></details>
-```
-
-- `<n>` is the number of cells sent as context (section 6.1) and `<m>` the length of the context. If the agent was not called, the line is `Sent: nothing (the agent was not called)`.
-- **What was sent, exactly.** Before the agent is called, the full request is saved as `__marimo__/solveit/sent-<cell id>.md` next to the notebook (one file per prompt cell, replaced on each Run): `# System prompt`, `# Tools` (names) and `# Message` (the context). The item after `Sent:` is `Exact text sent: <that relative path>`. If the file cannot be written, the item is `Exact text sent: not saved (<reason>)` and the Run goes on. With no notebook path (tests), there is no item.
-- There is one item per tool call, in order: the tool name without its `mcp__<server>__` prefix, its arguments as JSON, and the first 200 characters of its result (`error: ` first if the tool failed). With no tool calls, the item is `Tool calls: none`.
-- The duration is the wall time of the Run, from the click to the answer.
-- The block is a single line of HTML, and every value is HTML-escaped with newlines replaced by `⏎`, so no tool result can end the block early, render as math, or add code blocks for **Add code**.
-- The block is never sent as context in later prompts (section 6.2), never shown by the page tools (section 7.4), and ignored by **Add code** and `check_render`.
+- **Summary** (the `<summary>`): `Run details · <turns> turns · <n> tool calls · <s> s · <model> · <tokens in> tokens in, <out> out · USD <cost>`. Turns, tokens (input plus cache reads and writes) and cost come from the final `ResultMessage`, the model from the agent's messages; parts that are missing are left out.
+- **What was sent:** `Sent: <n> cells, <m> characters` (`<n>` cells sent as context per section 6.1, `<m>` the length of the context), or `Sent: nothing (the agent was not called)`.
+- **Exact text sent:** before the agent is called, the full request is saved as `__marimo__/solveit/sent-<cell id>.md` next to the notebook (one file per prompt cell, replaced on each Run): `# System prompt`, `# Tools` (names) and `# Message`. The item gives that relative path, or `not saved (<reason>)`; the Run goes on either way. With no notebook path (tests), there is no item.
+- **Full trace:** the whole trace (every step with untruncated results, the cells each step named, totals, the answer) is saved as `__marimo__/solveit/trace-<cell id>.json`, and the item gives its path.
+- `Tool calls: none` when there were none.
+- **Steps**, a numbered list in the order they happened: the agent's text between tool calls (`Claude: …`), and each tool call as a folded row: its summary is the tool name without the `mcp__<server>__` prefix and its arguments as JSON, then a link per cell the call names (`→ cell <i>: <first line>`, pointing to `#cell-<id>`); opened, it shows the result (at most 2000 characters, `error: ` first if the tool failed). The final message, which is the answer itself, is not repeated as a step. The cells a page tool names (`i`, `after`, `indices`) are resolved to cell ids when the call is made, because indices shift; marimo assigns ids by page position when a notebook loads, so after a reload a link can point to a different cell if cells were added or moved above it, and the first line in the link shows which cell was meant.
+- Every value is HTML-escaped; newlines are `⏎` in the agent's text and character references inside results, and `$` in results is escaped, so no tool result can end the block early, render as math, or add code blocks for **Add code**.
+- The block is never sent as context in later prompts (section 6.2), never shown by the page tools (section 7.4), and ignored by **Add code** and `check_render`. It runs from `<details><summary>Run details` to the last `</details>` on its line, so older blocks (`<details><summary>Run details</summary>…`) are read the same way.
 
 8.5 **Excerpt cells.** An excerpt cell is `mo.md(r"""<!-- paper: <url> -->` + newline + `<block>""")`, written like an answer cell (8.1) and run after it is created. `load_paper` reads only the paper (`<article class="ltx_document">` of arXiv's LaTeXML HTML), leaving out navigation, the author block, footnote marks and scripts. Blocks, in page order:
 - each paragraph (`p.ltx_p`) and each figure caption;
@@ -290,7 +288,7 @@ The README has these sections:
 15. `run_python` returns standard output and the last expression, and leaves the kernel globals unchanged.
 16. `ANTHROPIC_API_KEY` is not passed to the agent.
 17. The system prompt is exactly the eight rules of section 7.5, and none of the earlier rules remain (including "Never give a full solution unless asked", "short sentences" and "Be concise").
-18. The Run details block follows section 8.4: placement after the answer, collapsed, cells and characters sent, every tool call with its arguments and the first 200 characters of its result, the duration, and `Tool calls: none` or `Sent: nothing` when they apply.
+18. The Run details block follows section 8.4: placement after the answer, collapsed, one line; the summary with turns, tool calls, duration, model, tokens and cost; cells and characters sent; every step in order with the agent's text, each tool call folded with its full result (capped at 2000) and links to the cells it names, resolved when the call was made; the saved full trace; and `Tool calls: none` or `Sent: nothing` when they apply.
 19. The Run details block is not in the context of a later prompt, and `read_cell`, `find_cells`, `check_render` and **Add code** ignore it. Tool results containing newlines, code fences, `</details>`, `$`, `"""` or a trailing backslash cannot break it.
 20. For answers ending in plain text, a newline, a backslash, `"""`, emphasis, dashes, a quote, a code block, display math or an ellipsis, written and then replaced, the answer cell holds exactly the answer and the Run details block, with nothing after it.
 21. `annotate()` and `prompt()` record their cell id, text and kind. Annotate cells are prompt cells for every other purpose (answer placement, Add code, an unparsable cell).
@@ -305,7 +303,7 @@ The README has these sections:
 30. A second load of the same paper fetches and inserts nothing. It writes one status note, which later loads reuse.
 31. A failed download, a bad source or a page that is not LaTeXML writes a status note with the reason, and a later successful load removes it. The status note is never sent as context.
 32. A 404 is explained, other HTTP errors give their code, and the download sends `User-Agent: solveit` with a 30 s timeout.
-33. Progress follows section 7.8: elapsed time, tool lines (formatting, truncation, the last 8), thinking only before text, streamed text reset by a new message, subagent events ignored. Run shows it in the answer cell while the agent works, and the final answer contains none of it. A deleted cell stops the display.
+33. Progress follows section 7.8: elapsed time, every step in order with results as they arrive, streamed text reset by a new message, subagent events and text ignored, the final answer not repeated as a step. Run shows it in the answer cell while the agent works, and the final answer contains none of it. A deleted cell stops the display.
 34. Add code never calls the agent. Without an answer, with an answer that has no python block, or while Run is still working, it writes the message of section 5.5 in the right place; the next click replaces or removes it; the message is never sent as context.
 35. Each Run saves its exact request as in section 8.4 (system prompt, tool names including user tools, message), and Run details give the path; a failed save is reported and the Run still answers; no path, no item.
 36. Hide follows section 5.9: the marks on prompt and answer, both re-run, Run details kept, hidden cells left out of a later prompt's context, showing again restores both cells exactly, a Run of a hidden prompt writes a hidden answer, the button label follows the cell, and `read_cell` and `find_cells` withhold hidden cells.
