@@ -4,6 +4,8 @@
 
 A marimo notebook for working through one problem with Claude, step by step, following Pólya's four phases: understand the problem, make a plan, carry out the plan, look back. Each prompt cell sends everything above it on the page to Claude, and the answer comes back as an editable markdown cell directly below the prompt.
 
+The approach is Answer.AI's: see [SolveIt](https://www.answer.ai/posts/2025-10-01-solveit-full.html).
+
 ## Prerequisites
 
 - [`uv`](https://docs.astral.sh/uv/)
