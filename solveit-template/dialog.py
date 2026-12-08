@@ -11,7 +11,7 @@ def _():
     return annotate, load_paper, mo, prompt
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
     ## 1. Understand the problem
@@ -27,7 +27,7 @@ def _(prompt):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
     ## 2. Make a plan
@@ -43,7 +43,7 @@ def _(prompt):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
     ## 3. Carry out the plan
@@ -59,7 +59,7 @@ def _(prompt):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
     ## 4. Look back

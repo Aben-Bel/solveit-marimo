@@ -409,3 +409,21 @@ def test_fetch_success_sends_generic_user_agent(monkeypatch):
     monkeypatch.setattr(solveit.urllib.request, "urlopen", ok)
     assert solveit._fetch(URL) == (URL, "<p>é</p>")
     assert seen == {"ua": "solveit", "timeout": 30}
+
+
+def test_template_markdown_cells_show_only_rendered_text():
+    """dialog.py: the Pólya headings hide their code; the import and prompt cells show it."""
+    from pathlib import Path
+    tree = ast.parse((Path(__file__).parent.parent / "dialog.py").read_text())
+    cells = [f for f in tree.body if isinstance(f, ast.FunctionDef)]
+    seen = {"md": [], "other": []}
+    for f in cells:
+        deco = f.decorator_list[0]
+        hidden = isinstance(deco, ast.Call) and any(
+            k.arg == "hide_code" and k.value.value is True for k in deco.keywords)
+        first = f.body[0]
+        is_md = (isinstance(first, ast.Expr) and isinstance(first.value, ast.Call)
+                 and ast.unparse(first.value.func) == "mo.md")
+        seen["md" if is_md else "other"].append(hidden)
+    assert seen["md"] == [True] * 4
+    assert seen["other"] and not any(seen["other"])

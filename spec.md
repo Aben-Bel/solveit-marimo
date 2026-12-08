@@ -185,6 +185,8 @@ The starter notebook contains, in order:
 4. A note `## 3. Carry out the plan` with the text: *A few lines at a time. Check every output.* Then a prompt cell with empty text.
 5. A note `## 4. Look back` with the text: *Check the result. Another method? Does it generalise? What was learned?* Then a prompt cell with empty text.
 
+The four notes are saved with `@app.cell(hide_code=True)`, so they show only their rendered text, like answers; the import and prompt cells show their code.
+
 ## 10. Implementation reference
 
 All facts in this section were verified against marimo 0.26.1 and claude-agent-sdk 0.2.190.
