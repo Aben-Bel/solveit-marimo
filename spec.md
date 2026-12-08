@@ -36,7 +36,7 @@ solveit-template/
 
 5.1 A prompt cell is a code cell of the form `prompt("""<text>""")`.
 
-5.2 `prompt(text)` records the id of the cell that called it (section 10.2), and returns three buttons side by side: **Run**, **Add code** and **Hide from Claude** (section 5.9). The buttons are wrapped in a green callout (`.callout("success")`), grey (`neutral`) when the prompt is hidden, so prompts carry a coloured bar on the left.
+5.2 `prompt(text)` records the id of the cell that called it (section 10.2), and returns four buttons side by side: **Run**, **Stop** (section 5.10), **Add code** and **Hide from Claude** (section 5.9). The buttons are wrapped in a green callout (`.callout("success")`), grey (`neutral`) when the prompt is hidden, so prompts carry a coloured bar on the left.
 
 5.3 Running or re-running a prompt cell never calls the agent. The agent is called only when **Run** is clicked.
 
@@ -61,6 +61,8 @@ solveit-template/
 On any error, nothing is inserted: a status note `**load_paper failed:** <message>` is written directly below the load cell (replacing an earlier status note there) and run. The status note contains `ai:hide`, so it is never sent as context. A successful load removes it.
 
 5.9 **Hide from Claude.** The third button hides the prompt and its answer from the agent, for side quests and dead ends (the post's "dialog engineering": prune the page instead of correcting the AI in it). A click adds the line `# ai:hide` at the top of the prompt cell, and the visible line `<!-- ai:hide --> _hidden from Claude_` at the top of its answer (Run details kept), then re-runs both. The button then reads **Show to Claude**, and a click on it removes both lines, restoring both cells exactly. A Run of a hidden prompt writes a hidden answer. Hidden cells are excluded from the context (section 6.1) and from `read_cell` and `find_cells`.
+
+5.10 **Stop.** The second button ends a working Run of its prompt. It is a separate path that only cancels: the Run registers its task while it works, a Stop click marks the Run stopped, shows `_stopping… N s_` (Claude Code takes a few seconds to shut down) and cancels the task. The Run catches only a cancellation marked by Stop and writes its answer as usual from what it has: the streamed text so far, then `**Stopped by you after N s.**`, then Run details with the steps and tool results so far and the saved trace. Any other cancellation (the kernel shutting down) is not turned into an answer. Stop with no working Run, or a second click, does nothing. If Stop itself fails, the Run is unaffected. Cancelling the agent call shuts down the Claude Code process (verified: no process is left).
 
 ## 6. Context
 
@@ -307,6 +309,7 @@ The README has these sections:
 34. Add code never calls the agent. Without an answer, with an answer that has no python block, or while Run is still working, it writes the message of section 5.5 in the right place; the next click replaces or removes it; the message is never sent as context.
 35. Each Run saves its exact request as in section 8.4 (system prompt, tool names including user tools, message), and Run details give the path; a failed save is reported and the Run still answers; no path, no item.
 36. Hide follows section 5.9: the marks on prompt and answer, both re-run, Run details kept, hidden cells left out of a later prompt's context, showing again restores both cells exactly, a Run of a hidden prompt writes a hidden answer, the button label follows the cell, and `read_cell` and `find_cells` withhold hidden cells.
+37. Stop mid-Run keeps the streamed text, steps and tool results and adds the stopped line; it shows `stopping…` until the Run ends; with nothing running, a second click, or after the Run it does nothing; a Run that is not stopped writes its full answer; a Stop that raises leaves the Run working to its normal answer; another cancellation is not turned into an answer; a newer Run keeps its registration; the button sits between Run and Add code and its browser click is relayed.
 
 ### 12.2 Integration test (live kernel, fake agent)
 

@@ -1,13 +1,13 @@
 """Pólya-style problem solving and paper reading in marimo with Claude.
 
-`prompt(text)` renders Run / Add code / Hide buttons; `annotate(text)` does the same but
+`prompt(text)` renders Run / Stop / Add code / Hide buttons; `annotate(text)` does the same but
 asks for a Petzold-style, line-by-line annotation of the excerpt above.
 Run shows live progress below the prompt, rebuilds the context from every cell
 above it (`ai:hide` cells skipped), makes one `claude_agent_sdk.query` call and
 writes the result back as an editable `mo.md` cell with a collapsed Run details
 block that is never sent back; the exact request is saved under __marimo__/solveit.
 Add code copies the answer's python blocks into cells. Hide marks a prompt and its
-answer `ai:hide`.
+answer `ai:hide`. Stop ends a working Run; the answer keeps what it got so far.
 `load_paper(url)` inserts an arXiv HTML paper as excerpt cells.
 Code mode needs the document context set only by `marimo pair execute`; clicks relay.
 The agent gets WebSearch/WebFetch, eight page tools and the user's &`fn` tools,
@@ -116,6 +116,8 @@ PROMPT_COLOR, ANSWER_COLOR, HIDDEN_COLOR = "success", "info", "neutral"   # mo.c
 _prompts = {}  # prompt cell id -> (text, run, add-code, notebook filename, hide button)
 _kinds = {}  # cell id -> "prompt", "annotate" or "paper" (load_paper; text is the url)
 _tasks = set()  # strong references to running background tasks
+_stop_buttons = {}  # prompt cell id -> its Stop button
+_running = {}  # prompt cell id -> (Run task, its Progress), while a Run works
 
 
 def _cut(text):
@@ -158,17 +160,19 @@ def _runtime():
 
 
 def _buttons(text, kind):
-    """Record the calling cell as a prompt of kind, and return its Run and Add code buttons."""
+    """Record the calling cell as a prompt of kind, and return its Run, Stop, Add code and Hide buttons."""
     rc = _runtime()
     cell_id = rc.cell_id
     run = mo.ui.button(value=0, label="Run", on_click=lambda v: _click(cell_id, "run", v))
+    stop = mo.ui.button(value=0, label="Stop", on_click=lambda v: _click(cell_id, "stop", v))
+    _stop_buttons[cell_id] = stop
     add = mo.ui.button(value=0, label="Add code", on_click=lambda v: _click(cell_id, "add", v))
     label = "Show to Claude" if _hidden_now(rc, cell_id) else "Hide from Claude"
     hide = mo.ui.button(value=0, label=label, on_click=lambda v: _click(cell_id, "hide", v))
     _prompts[cell_id] = (text, run, add, getattr(rc, "filename", None), hide)
     _kinds[cell_id] = kind
     color = HIDDEN_COLOR if label == "Show to Claude" else PROMPT_COLOR
-    return mo.hstack([run, add, hide], justify="start").callout(color)
+    return mo.hstack([run, stop, add, hide], justify="start").callout(color)
 
 
 def _hidden_now(rc, cell_id):
@@ -209,8 +213,9 @@ def _click(cell_id, action, value):
 
 
 def _start(cell_id, action):
-    """Start the Run, Add code, Hide or Load paper task for the cell cell_id."""
-    actions = {"run": run_prompt, "add": add_code, "load": insert_paper, "hide": toggle_hide}
+    """Start the Run, Stop, Add code, Hide or Load paper task for the cell cell_id."""
+    actions = {"run": run_prompt, "add": add_code, "load": insert_paper, "hide": toggle_hide,
+               "stop": stop_run}
     return _spawn(actions[action](cell_id))
 
 
@@ -657,6 +662,7 @@ class Progress:
         self.events = []     # ("text", text) or ("tool", index into calls, cell refs)
         self.text = ""       # the message being streamed now
         self.meta = {}       # model, turns, usage, cost
+        self.stopped = False  # set by Stop
 
     def add_text(self, text):
         """Record a finished piece of the agent's text; the stream starts over."""
@@ -766,6 +772,8 @@ def save_trace(cell_id, progress, answer):
 async def run_prompt(cell_id):
     """Run the prompt in cell_id: live progress, context, agent call, answer and Run details."""
     start, sent, calls, saved, progress = time.monotonic(), None, [], None, Progress()
+    task = asyncio.current_task()
+    _running[cell_id] = (task, progress)                          # lets Stop find this Run
     try:
         async with _showing(lambda t: write_answer(cell_id, t), progress):
             ctx = _context()
@@ -776,11 +784,41 @@ async def run_prompt(cell_id):
             system = ANNOTATE_PROMPT if kind == "annotate" else SYSTEM_PROMPT
             saved = save_sent(cell_id, system, tools, context)
             answer = await ask(context, tools, calls, system, progress)
+    except asyncio.CancelledError:
+        _unregister(cell_id, task)
+        if not progress.stopped:
+            raise                                                 # not Stop: let it cancel
+        task.uncancel()
+        answer = _stopped_text(progress, start)
     except Exception as e:
         answer = f"**Error:** {e}"
+    _unregister(cell_id, task)
     trace = save_trace(cell_id, progress, answer) if sent else None
     details = run_details(sent, calls, time.monotonic() - start, saved, progress, trace)
     await write_answer(cell_id, f"{answer.rstrip()}\n\n{details}")
+
+
+def _unregister(cell_id, task):
+    """Forget the running Run of cell_id, if it is task (a newer Run keeps its entry)."""
+    if _running.get(cell_id, (None,))[0] is task:
+        del _running[cell_id]
+
+
+def _stopped_text(progress, start):
+    """Return the answer of a stopped Run: the text written so far and a note that it stopped."""
+    note = f"**Stopped by you after {time.monotonic() - start:.0f} s.**"
+    partial = progress.text.strip()
+    return f"{partial}\n\n{note}" if partial else note
+
+
+async def stop_run(cell_id):
+    """Stop the Run of the prompt in cell_id, if one is working; the Run then writes what it has."""
+    task, progress = _running.get(cell_id, (None, None))
+    if task is None or task.done() or progress.stopped:
+        return
+    progress.stopped = True
+    progress.label = "stopping\u2026"                        # shown until Claude Code has shut down
+    task.cancel()
 
 
 def code_blocks(text):
