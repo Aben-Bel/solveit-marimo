@@ -542,7 +542,7 @@ async def write_answer(cell_id, text):
         below = cells[i + 1] if i + 1 < len(cells) else None
         source = answer_source(text, cells[i].code.startswith(HIDE_LINE + "\n"))
         if below is not None and cell_kind(below.code) == "answer":
-            ctx.edit_cell(below.id, code=source)
+            ctx.edit_cell(below.id, code=source, hide_code=True)
             target = below.id
         else:
             target = ctx.create_cell(source, after=cell_id, hide_code=True)
@@ -563,7 +563,7 @@ async def toggle_hide(cell_id):
         if below is not None and cell_kind(below.code) == "answer":
             call = _parse_call(below.code)
             body = _answer_body(_first_arg(below.code, call) if call is not None else below.code)
-            ctx.edit_cell(below.id, code=answer_source(body, hide))
+            ctx.edit_cell(below.id, code=answer_source(body, hide), hide_code=True)
             ctx.run_cell(below.id)
 
 
@@ -1126,7 +1126,7 @@ async def _paper_status(cell_id, text):
         below = cells[i + 1] if i + 1 < len(cells) else None
         source = md_source(f"{STATUS}\n{text}")
         if below is not None and STATUS in below.code:
-            ctx.edit_cell(below.id, code=source)
+            ctx.edit_cell(below.id, code=source, hide_code=True)
             target = below.id
         else:
             target = ctx.create_cell(source, after=cell_id, hide_code=True)

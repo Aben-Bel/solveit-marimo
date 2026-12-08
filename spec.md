@@ -151,7 +151,7 @@ mo.md(r"""<!-- ai:answer -->
 
 If the text contains `"""` or ends with a backslash, the cell is written as `mo.md(<repr of the text>)` instead.
 
-The answer's output is a blue callout: the source ends with `.callout("info")` (`neutral`, grey, when hidden), and every reader of answer cells unwraps it; older answers without it still read as answers. Notes stay uncoloured. The answer cell is created with hidden code (`hide_code=True`), so it shows only the rendered markdown, like a markdown cell; the source appears only while the user edits it. Notes added by the `add_cell` page tool are created the same way; code cells (from Add code or `add_cell`) keep their code visible.
+The answer's output is a blue callout: the source ends with `.callout("info")` (`neutral`, grey, when hidden), and every reader of answer cells unwraps it; older answers without it still read as answers. Notes stay uncoloured. The answer cell is created with hidden code (`hide_code=True`), so it shows only the rendered markdown, like a markdown cell; the source appears only while the user edits it. Every later edit of an answer (a new Run, Hide, Show) sets `hide_code=True` again, so answers made before this rule are hidden on their next Run; the same holds for the Load paper status note. Notes added by the `add_cell` page tool are created the same way; code cells (from Add code or `add_cell`) keep their code visible.
 
 8.2 The answer cell sits directly below its prompt cell. A second **Run** replaces it, and never adds another one.
 

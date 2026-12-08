@@ -346,6 +346,27 @@ async def test_answers_and_notes_show_only_rendered_text(page, agent):
 
 
 
+async def test_old_answers_get_their_code_hidden_on_the_next_run(page, agent):
+    """An answer made before answers hid their code is hidden when Run, Hide or Show edits it."""
+    p = add_prompt(page, "go")
+    page.cells.append(FakeCell(solveit.answer_source("old answer"), hide_code=False))
+    await solveit.run_prompt(p.id)
+    assert solveit.note_text(page.cells[1].code) == "the answer" and page.cells[1].hide_code is True
+    for hidden in (False, True):
+        page.cells[1].hide_code = False
+        await solveit.toggle_hide(p.id)
+        assert page.cells[1].hide_code is True
+        assert page.cells[0].code.startswith(solveit.HIDE_LINE) is not hidden
+    assert page.cells[0].hide_code is False                           # the prompt keeps its code
+
+
+async def test_old_load_paper_status_gets_its_code_hidden(page, agent):
+    page.cells.append(FakeCell('load_paper("x")'))
+    page.cells.append(FakeCell(solveit.md_source(f"{solveit.STATUS}\nold"), hide_code=False))
+    await solveit._paper_status(page.cells[0].id, "new")
+    assert "new" in page.cells[1].code and page.cells[1].hide_code is True
+
+
 async def test_prompts_and_answers_are_coloured_notes_are_not(page, agent, monkeypatch):
     from types import SimpleNamespace
     page.cells.append(FakeCell('mo.md(r"""my note""")'))

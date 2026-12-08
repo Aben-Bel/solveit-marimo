@@ -98,9 +98,13 @@ class FakeCtx:
         self.page.cells.insert(self.page.index(after) + 1, cell)
         return cell.id
 
-    def edit_cell(self, cid, code=None):
+    def edit_cell(self, cid, code=None, *, hide_code=None):
         assert self.entered, "edits need `async with`"
-        self.page.cells[self.page.index(cid)].code = code
+        cell = self.page.cells[self.page.index(cid)]
+        if code is not None:
+            cell.code = code
+        if hide_code is not None:                                 # like marimo: None keeps it
+            cell.hide_code = hide_code
 
     def delete_cell(self, cid):
         assert self.entered, "edits need `async with`"
