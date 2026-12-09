@@ -2,7 +2,7 @@
 
 `prompt(text, **options)` renders Run / Stop / Add code / Hide buttons; `annotate` does the same
 but asks for a Petzold-style annotation of the excerpt above. Keyword arguments are Claude Agent
-SDK options (checked against ClaudeAgentOptions), e.g. thinking={"type": "disabled"}.
+SDK options (checked against ClaudeAgentOptions), e.g. effort="low".
 Run shows live progress below the prompt, rebuilds the context from every cell
 above it (`ai:hide` cells skipped), makes one `claude_agent_sdk.query` call and
 writes the result back (SVG and mermaid made to render) as a `mo.md` cell with a Run

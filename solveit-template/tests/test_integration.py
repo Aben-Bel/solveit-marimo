@@ -21,8 +21,8 @@ PROMPT1 = (                                   # the starter prompt, showing its 
     'prompt(\n'
     '    """Help me restate the problem.""",\n'
     '    model=None,  # None: Claude Code\'s default; or e.g. "claude-fable-5-2"\n'
-    '    effort=None,  # None: default; or "low", "medium", "high", "xhigh", "max"\n'
-    '    thinking=None,  # None: default; or {"type": "disabled"} to turn thinking off\n'
+    '    effort=None,  # None: default ("high" on Opus); or "low", "medium", "xhigh", "max"\n'
+    '    thinking=None,  # ignored: Claude Code 2.1.337 always thinks; use effort to think less\n'
     ')')
 PROMPT1_TEXT = '"""Help me restate the problem.""",'      # its line, as found in the saved file
 

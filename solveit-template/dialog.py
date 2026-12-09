@@ -26,8 +26,8 @@ def _(prompt):
     prompt(
         """Help me restate the problem.""",
         model=None,  # None: Claude Code's default; or e.g. "claude-fable-5-2"
-        effort=None,  # None: default; or "low", "medium", "high", "xhigh", "max"
-        thinking=None,  # None: default; or {"type": "disabled"} to turn thinking off
+        effort=None,  # None: default ("high" on Opus); or "low", "medium", "xhigh", "max"
+        thinking=None,  # ignored: Claude Code 2.1.337 always thinks; use effort to think less
     )
     return
 
