@@ -23,7 +23,12 @@ def _(mo):
 
 @app.cell
 def _(prompt):
-    prompt("""Help me restate the problem.""")
+    prompt(
+        """Help me restate the problem.""",
+        model=None,  # None: Claude Code's default; or e.g. "claude-fable-5-2"
+        effort=None,  # None: default; or "low", "medium", "high", "xhigh", "max"
+        thinking=None,  # None: default; or {"type": "disabled"} to turn thinking off
+    )
     return
 
 

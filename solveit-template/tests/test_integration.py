@@ -17,7 +17,14 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-PROMPT1 = 'prompt("""Help me restate the problem.""")'
+PROMPT1 = (                                   # the starter prompt, showing its options
+    'prompt(\n'
+    '    """Help me restate the problem.""",\n'
+    '    model=None,  # None: Claude Code\'s default; or e.g. "claude-fable-5-2"\n'
+    '    effort=None,  # None: default; or "low", "medium", "high", "xhigh", "max"\n'
+    '    thinking=None,  # None: default; or {"type": "disabled"} to turn thinking off\n'
+    ')')
+PROMPT1_TEXT = '"""Help me restate the problem.""",'      # its line, as found in the saved file
 
 
 def clean_env(**extra):
@@ -169,7 +176,7 @@ def test_live_kernel_flow(notebook):
 
     def file_answer_below():
         saved = saved_cells(nb.path)
-        j = next(k for k, body in enumerate(saved) if PROMPT1 in body)
+        j = next(k for k, body in enumerate(saved) if PROMPT1_TEXT in body)
         return ("fake answer" in saved[j + 1] and "<!-- ai:answer -->" in saved[j + 1]
                 and re.search(r'</details>\s*"""\)\.callout\("info"\)\s*$', saved[j + 1]))
     wait_for(file_answer_below, what="answer in saved file")

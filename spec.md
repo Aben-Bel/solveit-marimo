@@ -36,7 +36,7 @@ solveit-template/
 
 5.1 A prompt cell is a code cell of the form `prompt("""<text>""")`.
 
-5.2 `prompt(text)` records the id of the cell that called it (section 10.2), and returns four buttons side by side: **Run**, **Stop** (section 5.10), **Add code** and **Hide from Claude** (section 5.9). The buttons are wrapped in a green callout (`.callout("success")`), grey (`neutral`) when the prompt is hidden, so prompts carry a coloured bar on the left.
+5.2 `prompt(text, **options)` records the id of the cell that called it (section 10.2) and its options (section 5.11), and returns four buttons side by side: **Run**, **Stop** (section 5.10), **Add code** and **Hide from Claude** (section 5.9). The buttons are wrapped in a green callout (`.callout("success")`), grey (`neutral`) when the prompt is hidden, so prompts carry a coloured bar on the left.
 
 5.3 Running or re-running a prompt cell never calls the agent. The agent is called only when **Run** is clicked.
 
@@ -63,6 +63,8 @@ On any error, nothing is inserted: a status note `**load_paper failed:** <messag
 5.9 **Hide from Claude.** The third button hides the prompt and its answer from the agent, for side quests and dead ends (the post's "dialog engineering": prune the page instead of correcting the AI in it). A click adds the line `# ai:hide` at the top of the prompt cell, and the visible line `<!-- ai:hide --> _hidden from Claude_` at the top of its answer (Run details kept), then re-runs both. The button then reads **Show to Claude**, and a click on it removes both lines, restoring both cells exactly. A Run of a hidden prompt writes a hidden answer. Hidden cells are excluded from the context (section 6.1) and from `read_cell` and `find_cells`.
 
 5.10 **Stop.** The second button ends a working Run of its prompt. It is a separate path that only cancels: the Run registers its task while it works, a Stop click marks the Run stopped, shows `_stopping… N s_` (Claude Code takes a few seconds to shut down) and cancels the task. The Run catches only a cancellation marked by Stop and writes its answer as usual from what it has: the streamed text so far, then `**Stopped by you after N s.**`, then Run details with the steps and tool results so far and the saved trace. Any other cancellation (the kernel shutting down) is not turned into an answer. Stop with no working Run, or a second click, does nothing. If Stop itself fails, the Run is unaffected. Cancelling the agent call shuts down the Claude Code process (verified: no process is left).
+
+5.11 **Options per prompt.** `prompt(text, **options)` and `annotate(text, **options)` take any keyword argument that `claude_agent_sdk.ClaudeAgentOptions` has, for the Runs of that prompt only: `prompt("...", thinking={"type": "disabled"})`, `prompt("...", model="claude-fable-5-2", effort="high")`. Without options a Run is exactly as before. An option set to `None` means Claude Code's own default: it is dropped before the Run (a `None` for a protected or unknown name is still refused, so it cannot hide a mistake). At the start of a Run the options are checked: an option solveit sets itself (`system_prompt`, `tools`, `mcp_servers`, `allowed_tools`, `include_partial_messages`) is refused; an unknown name is refused, naming the closest real option; a value is checked against the option's type hint with pydantic, and types pydantic cannot check are passed as given. A refused option becomes the answer (`**Error:** …`) and the agent is not called. The options of a Run are shown in Run details (`Options: name=value, …`), saved in the request file (`# Options`) and in the trace (`options`). The prompt text is the first positional argument or `text=`; options never appear in the context.
 
 ## 6. Context
 
@@ -117,6 +119,7 @@ After changing a cell, a page tool re-runs that cell. `read_cell` and `find_cell
 > The user learns by doing it themselves, in small steps. Give the smallest useful next step (one idea, one question, or a few lines of code), then stop so the user can take it. If the prompt asks several things, say so and answer the first; if it asks for a whole solution, program or notebook, say in one sentence that it would take the work away from the user and give the first step instead, unless the user has said they want the whole thing and why.
 > Be candid. If the request is too broad, the plan has a flaw, or the user's reasoning or note is wrong, say so first, with the reason. Never open by agreeing or praising. When the user pushes back, check the argument: concede only the part that is correct and name it; if the user is wrong, say why.
 > Never propose page edits unless asked. Ask at most one clarifying question.
+> Show, do not only tell: when a picture explains better than words (a setup, rays or forces, the shape of a function, the steps of an argument, a comparison of cases), draw it. These render in your answer: LaTeX math in $...$, \(...\) and $$...$$; inline SVG with a viewBox, a width of at most 600 and <text> labels; ```mermaid blocks for flows and structures; markdown and HTML tables; HTML colour and boxes. LaTeX outside math (\section, TikZ, tabular) does not render, so draw it as SVG or a table instead. Keep each picture small, label what matters, and say in words what it shows.
 > Write plain, connected prose: no filler, no repetition, no long sentences and no clipped fragments. Concise is not brief: never drop a step, definition or check to save space.
 
 7.6 The answer is the `result` field of the final `ResultMessage`. Tool calls are read from the same message stream: each `ToolUseBlock` (name and arguments) is paired with the `ToolResultBlock` that has its id. This covers the built-in, page and user tools.
@@ -134,6 +137,7 @@ After changing a cell, a page tool re-runs that cell. `read_cell` and `find_cell
 > End with one question the reader should now be able to answer.
 > *(the context, math, Pólya and candor rules of section 7.5, word for word)*
 > Never propose page edits unless asked.
+> *(the picture rule of section 7.5, word for word)*
 > *(the prose rule of section 7.5, word for word)*
 
 The annotation prompt has no small-step rule: annotating the whole excerpt is the step the user asked for.
@@ -151,6 +155,8 @@ mo.md(r"""<!-- ai:answer -->
 
 If the text contains `"""` or ends with a backslash, the cell is written as `mo.md(<repr of the text>)` instead.
 
+**Pictures.** Before the answer is written, solveit makes its pictures render (verified in a browser). Each ```` ```mermaid ```` block becomes marimo's diagram element (`mo.mermaid(...).text`), since `mo.md` shows mermaid only as code. Each inline `<svg>…</svg>` outside a code block is flattened: blank lines removed (markdown silently drops everything after a blank line inside the SVG), every line starting at the margin (indented SVG shows as code), and `$` written `&#36;` (a `$` in a label is read as math). SVG inside a code block is left as it is. When an answer is read back (context, Add code, page tools), each diagram element is turned back into the ```` ```mermaid ```` block Claude wrote. The trace keeps the answer exactly as Claude wrote it.
+
 The answer's output is a blue callout: the source ends with `.callout("info")` (`neutral`, grey, when hidden), and every reader of answer cells unwraps it; older answers without it still read as answers. Notes stay uncoloured. The answer cell is created with hidden code (`hide_code=True`), so it shows only the rendered markdown, like a markdown cell; the source appears only while the user edits it. Every later edit of an answer (a new Run, Hide, Show) sets `hide_code=True` again, so answers made before this rule are hidden on their next Run; the same holds for the Load paper status note. Notes added by the `add_cell` page tool are created the same way; code cells (from Add code or `add_cell`) keep their code visible.
 
 8.2 The answer cell sits directly below its prompt cell. A second **Run** replaces it, and never adds another one.
@@ -163,6 +169,7 @@ The answer's output is a blue callout: the source ends with `.callout("info")` (
 - **What was sent:** `Sent: <n> cells, <m> characters` (`<n>` cells sent as context per section 6.1, `<m>` the length of the context), or `Sent: nothing (the agent was not called)`.
 - **Exact text sent:** before the agent is called, the full request is saved as `__marimo__/solveit/sent-<cell id>.md` next to the notebook (one file per prompt cell, replaced on each Run): `# System prompt`, `# Tools` (names) and `# Message`. The item gives that relative path, or `not saved (<reason>)`; the Run goes on either way. With no notebook path (tests), there is no item.
 - **Full trace:** the whole trace (every step with untruncated results, the cells each step named, totals, the answer) is saved as `__marimo__/solveit/trace-<cell id>.json`, and the item gives its path.
+- `Options: name=value, …` when the prompt has options (section 5.11).
 - `Tool calls: none` when there were none.
 - **Steps**, a numbered list in the order they happened: the agent's text between tool calls (`Claude: …`), and each tool call as a folded row: its summary is the tool name without the `mcp__<server>__` prefix and its arguments as JSON, then a link per cell the call names (`→ cell <i>: <first line>`, pointing to `#cell-<id>`); opened, it shows the result (at most 2000 characters, `error: ` first if the tool failed). The final message, which is the answer itself, is not repeated as a step. The cells a page tool names (`i`, `after`, `indices`) are resolved to cell ids when the call is made, because indices shift; marimo assigns ids by page position when a notebook loads, so after a reload a link can point to a different cell if cells were added or moved above it, and the first line in the link shows which cell was meant.
 - Every value is HTML-escaped; newlines are `⏎` in the agent's text and character references inside results, and `$` in results is escaped, so no tool result can end the block early, render as math, or add code blocks for **Add code**.
@@ -180,7 +187,17 @@ Headings (`#` to `####`) are put in front of the block that follows them; run-in
 The starter notebook contains, in order:
 
 1. A cell with `import marimo as mo` and `from solveit import annotate, load_paper, prompt`.
-2. A note `## 1. Understand the problem` with the text: *What is the unknown? What are the data? What is the condition? Draw a figure. Introduce notation. Restate the problem.* Then a prompt cell: `prompt("""Help me restate the problem.""")`.
+2. A note `## 1. Understand the problem` with the text: *What is the unknown? What are the data? What is the condition? Draw a figure. Introduce notation. Restate the problem.* Then a prompt cell that also shows the most useful options (section 5.11) with their defaults:
+
+   ```python
+   prompt(
+       """Help me restate the problem.""",
+       model=None,  # None: Claude Code's default; or e.g. "claude-fable-5-2"
+       effort=None,  # None: default; or "low", "medium", "high", "xhigh", "max"
+       thinking=None,  # None: default; or {"type": "disabled"} to turn thinking off
+   )
+   ```
+
 3. A note `## 2. Make a plan` with the text: *A related problem? A simpler or partial problem? Work backwards? An auxiliary element? Split into parts? Are all the data used?* Then a prompt cell with empty text.
 4. A note `## 3. Carry out the plan` with the text: *A few lines at a time. Check every output.* Then a prompt cell with empty text.
 5. A note `## 4. Look back` with the text: *Check the result. Another method? Does it generalise? What was learned?* Then a prompt cell with empty text.
@@ -293,7 +310,7 @@ The README has these sections:
 14. `check_render` reports no leftovers for `$\epsilon>0$`, nor for `$$S_d=1\tag{8}$$` as its own paragraph. It reports a leftover for `\epsilon>0` with no delimiters.
 15. `run_python` returns standard output and the last expression, and leaves the kernel globals unchanged.
 16. `ANTHROPIC_API_KEY` is not passed to the agent.
-17. The system prompt is exactly the eight rules of section 7.5, and none of the earlier rules remain (including "Never give a full solution unless asked", "short sentences" and "Be concise").
+17. The system prompt is exactly the nine rules of section 7.5, and none of the earlier rules remain (including "Never give a full solution unless asked", "short sentences" and "Be concise").
 18. The Run details block follows section 8.4: placement after the answer, collapsed, one line; the summary with turns, tool calls, duration, model, tokens and cost; cells and characters sent; every step in order with the agent's text, each tool call folded with its full result (capped at 2000) and links to the cells it names, resolved when the call was made; the saved full trace; and `Tool calls: none` or `Sent: nothing` when they apply.
 19. The Run details block is not in the context of a later prompt, and `read_cell`, `find_cells`, `check_render` and **Add code** ignore it. Tool results containing newlines, code fences, `</details>`, `$`, `"""` or a trailing backslash cannot break it.
 20. For answers ending in plain text, a newline, a backslash, `"""`, emphasis, dashes, a quote, a code block, display math or an ellipsis, written and then replaced, the answer cell holds exactly the answer and the Run details block, with nothing after it.
@@ -314,6 +331,8 @@ The README has these sections:
 35. Each Run saves its exact request as in section 8.4 (system prompt, tool names including user tools, message), and Run details give the path; a failed save is reported and the Run still answers; no path, no item.
 36. Hide follows section 5.9: the marks on prompt and answer, both re-run, Run details kept, hidden cells left out of a later prompt's context, showing again restores both cells exactly, a Run of a hidden prompt writes a hidden answer, the button label follows the cell, and `read_cell` and `find_cells` withhold hidden cells.
 37. Stop mid-Run keeps the streamed text, steps and tool results and adds the stopped line; it shows `stopping…` until the Run ends; with nothing running, a second click, or after the Run it does nothing; a Run that is not stopped writes its full answer; a Stop that raises leaves the Run working to its normal answer; another cancellation is not turned into an answer; a newer Run keeps its registration; the button sits between Run and Add code and its browser click is relayed.
+38. Options follow section 5.11: they reach the agent with solveit's own options intact; without options nothing changes; they belong to their prompt only; annotate takes them; protected, unknown (with the closest name) and ill-typed options become an error answer and the agent is not called; types pydantic cannot check pass; Run details, the request file and the trace show them, with `$` escaped in Run details; the prompt text ignores options in every form, and options never reach the context; prompt() re-run without options forgets them; `None` options are dropped, but a `None` for a protected or misspelled name is still refused; the starter prompt lists `model`, `effort` and `thinking`, each `None`.
+39. Pictures follow section 8.1: SVG is flattened with `$` escaped, indented SVG starts at the margin, SVG in a code block is untouched, text without pictures is unchanged, mermaid blocks become diagram elements and read back exactly (one or several, mixed with SVG), a Run writes them and sends them back as written, Add code copies only python, the trace keeps Claude's text, and an unreadable element is left as is.
 
 ### 12.2 Integration test (live kernel, fake agent)
 

@@ -1,11 +1,12 @@
 """Pólya-style problem solving and paper reading in marimo with Claude.
 
-`prompt(text)` renders Run / Stop / Add code / Hide buttons; `annotate(text)` does the same but
-asks for a Petzold-style, line-by-line annotation of the excerpt above.
+`prompt(text, **options)` renders Run / Stop / Add code / Hide buttons; `annotate` does the same
+but asks for a Petzold-style annotation of the excerpt above. Keyword arguments are Claude Agent
+SDK options (checked against ClaudeAgentOptions), e.g. thinking={"type": "disabled"}.
 Run shows live progress below the prompt, rebuilds the context from every cell
 above it (`ai:hide` cells skipped), makes one `claude_agent_sdk.query` call and
-writes the result back as an editable `mo.md` cell with a collapsed Run details
-block that is never sent back; the exact request is saved under __marimo__/solveit.
+writes the result back (SVG and mermaid made to render) as a `mo.md` cell with a Run
+details block that is never sent back; the exact request is saved under __marimo__/solveit.
 Add code copies the answer's python blocks into cells. Hide marks a prompt and its
 answer `ai:hide`. Stop ends a working Run; the answer keeps what it got so far.
 `load_paper(url)` inserts an arXiv HTML paper as excerpt cells.
@@ -17,6 +18,8 @@ and authenticates with the Claude Code login (ANTHROPIC_API_KEY is removed).
 import ast
 import asyncio
 import contextlib
+import dataclasses
+import difflib
 import html
 import inspect
 import io
@@ -55,6 +58,14 @@ BUILTIN_TOOLS = ["WebSearch", "WebFetch"]
 CONTEXT_RULE = ("Context is only the cells above the prompt. Cells below exist but are not sent, "
                 "so never call something missing because it is not above.")
 MATH_RULE = "Both $...$ and \\(...\\) render in marimo. Never call either one wrong."
+VISUAL_RULE = ("Show, do not only tell: when a picture explains better than words (a setup, rays or "
+               "forces, the shape of a function, the steps of an argument, a comparison of cases), "
+               "draw it. These render in your answer: LaTeX math in $...$, \\(...\\) and $$...$$; "
+               "inline SVG with a viewBox, a width of at most 600 and <text> labels; ```mermaid "
+               "blocks for flows and structures; markdown and HTML tables; HTML colour and boxes. "
+               "LaTeX outside math (\\section, TikZ, tabular) does not render, so draw it as SVG or "
+               "a table instead. Keep each picture small, label what matters, and say in words "
+               "what it shows.")
 POLYA_RULE = ("Keep Pólya's method in mind as a way of thinking (understand the problem, make a "
               "plan, carry it out, look back), not as steps to announce or headings to look for. "
               "Never ask which phase the user is in.")
@@ -77,6 +88,7 @@ SYSTEM_PROMPT = "\n".join([
     "give the first step instead, unless the user has said they want the whole thing and why.",
     CANDOR_RULE,
     "Never propose page edits unless asked. Ask at most one clarifying question.",
+    VISUAL_RULE,
     STYLE_RULE,
 ])
 ANNOTATE_PROMPT = "\n".join([
@@ -97,6 +109,7 @@ ANNOTATE_PROMPT = "\n".join([
     POLYA_RULE,
     CANDOR_RULE,
     "Never propose page edits unless asked.",
+    VISUAL_RULE,
     STYLE_RULE,
 ])
 ANNOTATE_DEFAULT = "Annotate the excerpt directly above."
@@ -118,6 +131,9 @@ _kinds = {}  # cell id -> "prompt", "annotate" or "paper" (load_paper; text is t
 _tasks = set()  # strong references to running background tasks
 _stop_buttons = {}  # prompt cell id -> its Stop button
 _running = {}  # prompt cell id -> (Run task, its Progress), while a Run works
+_options = {}  # prompt cell id -> agent options given to prompt()/annotate() as keyword arguments
+SOLVEIT_OPTIONS = ("system_prompt", "tools", "mcp_servers", "allowed_tools",
+                   "include_partial_messages")  # set by solveit; a Run depends on them
 
 
 def _cut(text):
@@ -159,10 +175,11 @@ def _runtime():
     return runtime_context()
 
 
-def _buttons(text, kind):
+def _buttons(text, kind, options=None):
     """Record the calling cell as a prompt of kind, and return its Run, Stop, Add code and Hide buttons."""
     rc = _runtime()
     cell_id = rc.cell_id
+    _options[cell_id] = dict(options or {})
     run = mo.ui.button(value=0, label="Run", on_click=lambda v: _click(cell_id, "run", v))
     stop = mo.ui.button(value=0, label="Stop", on_click=lambda v: _click(cell_id, "stop", v))
     _stop_buttons[cell_id] = stop
@@ -183,14 +200,51 @@ def _hidden_now(rc, cell_id):
         return False
 
 
-def prompt(text=""):
-    """Record the calling cell's id and text, and return its Run and Add code buttons."""
-    return _buttons(text, "prompt")
+def prompt(text="", **options):
+    """Record the calling cell's id, text and agent options; return its buttons."""
+    return _buttons(text, "prompt", options)
 
 
-def annotate(text=""):
+def annotate(text="", **options):
     """Like prompt, but ask for a line-by-line annotation of the excerpt above the cell."""
-    return _buttons(text, "annotate")
+    return _buttons(text, "annotate", options)
+
+
+def check_options(options):
+    """Return options checked against ClaudeAgentOptions (None ones dropped), or raise ValueError."""
+    from pydantic import TypeAdapter, ValidationError
+
+    names = [f.name for f in dataclasses.fields(ClaudeAgentOptions)]
+    try:
+        hints = typing.get_type_hints(ClaudeAgentOptions)
+    except Exception:
+        hints = {}
+    checked = {}
+    for name, value in options.items():
+        if value is None and name not in SOLVEIT_OPTIONS and name in names:
+            continue                                              # None: Claude Code's default
+        if name in SOLVEIT_OPTIONS:
+            raise ValueError(f"`{name}` is set by solveit and cannot be given to prompt()")
+        if name not in names:
+            close = difflib.get_close_matches(name, names, n=1)
+            hint = f"; did you mean `{close[0]}`?" if close else ""
+            raise ValueError(f"`{name}` is not a Claude Agent SDK option{hint}")
+        try:
+            adapter = TypeAdapter(hints.get(name, typing.Any))
+        except Exception:
+            checked[name] = value                                 # a type pydantic cannot check
+            continue
+        try:
+            checked[name] = adapter.validate_python(value)
+        except ValidationError:
+            expected = str(hints[name]).replace("typing.", "")
+            raise ValueError(f"`{name}={value!r}` is not valid; expected {expected}") from None
+    return checked
+
+
+def options_text(options):
+    """Return the agent options of a Run as `name=value` pairs, or an empty string."""
+    return ", ".join(f"{k}={v!r}" for k, v in options.items())
 
 
 def load_paper(url):
@@ -325,7 +379,7 @@ def note_text(code):
         return PAPER_RE.sub("", text, count=1)
     if MARK not in text:
         return text
-    return strip_details(_answer_body(text))
+    return _mermaid_back(strip_details(_answer_body(text)))
 
 
 def _answer_body(text):
@@ -342,9 +396,16 @@ def _source(cell):
 
 
 def prompt_text(code):
-    """Return the text argument of a prompt cell."""
+    """Return the text argument of a prompt cell (positional or `text=`; other options ignored)."""
     call = _prompt_call(code)
-    return _first_arg(code, call) if isinstance(call, ast.Call) else code
+    if not isinstance(call, ast.Call):
+        return code
+    args = call.args[:1] or [k.value for k in call.keywords if k.arg == "text"]
+    if not args:
+        return ""
+    if isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
+        return args[0].value
+    return ast.get_source_segment(code, args[0]) or ""
 
 
 def _strip_html(text):
@@ -515,6 +576,39 @@ def md_source(text):
     return f"mo.md({text!r})"
 
 
+MERMAID_RE = re.compile(r"^[ \t]*```[ \t]*mermaid[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.M | re.S)
+MERMAID_HTML_RE = re.compile(r"<marimo-mermaid data-diagram='([^']*)'></marimo-mermaid>")
+FENCE_RE = re.compile(r"^[ \t]*(```|~~~)[^\n]*\n.*?^[ \t]*\1[ \t]*$", re.M | re.S)
+SVG_RE = re.compile(r"[ \t]*<svg\b.*?</svg>", re.S | re.I)
+
+
+def _flat_svg(m):
+    """Return an SVG block as markdown keeps it whole: no blank or indented lines, `$` escaped."""
+    lines = [ln.strip() for ln in m.group(0).splitlines() if ln.strip()]
+    return "\n".join(lines).replace("$", "&#36;")
+
+
+def visuals(text):
+    """Make the pictures in an answer render: mermaid blocks become diagrams, SVG is kept whole."""
+    text = MERMAID_RE.sub(lambda m: mo.mermaid(m.group(1).strip("\n")).text, text)
+    parts, last = [], 0
+    for fence in FENCE_RE.finditer(text):                         # SVG shown as code stays code
+        parts += [SVG_RE.sub(_flat_svg, text[last:fence.start()]), fence.group(0)]
+        last = fence.end()
+    return "".join(parts) + SVG_RE.sub(_flat_svg, text[last:])
+
+
+def _mermaid_back(text):
+    """Turn marimo mermaid elements back into ```mermaid blocks, as Claude wrote them."""
+    def block(m):
+        """Return the ```mermaid block for one element, or the element if it cannot be read."""
+        try:
+            return f"```mermaid\n{json.loads(html.unescape(m.group(1)))}\n```"
+        except ValueError:
+            return m.group(0)
+    return MERMAID_HTML_RE.sub(block, text)
+
+
 def answer_source(text, hidden=False):
     """Return the source of an answer cell holding text, coloured, marked hidden if asked."""
     body = f"{MARK}\n{HIDDEN_NOTE}\n\n{text}" if hidden else f"{MARK}\n{text}"
@@ -643,6 +737,8 @@ def run_details(sent, calls, seconds, saved=None, progress=None, trace=None):
         items.append(f"Exact text sent: {_esc(saved)}")
     if trace:
         items.append(f"Full trace: {_esc(trace)}")
+    if progress is not None and progress.options:
+        items.append(f"Options: {_esc(options_text(progress.options)).replace('$', '&#36;')}")
     if not calls:
         items.append("Tool calls: none")
     events = progress.events if progress is not None else [("tool", k, []) for k in range(len(calls))]
@@ -663,6 +759,7 @@ class Progress:
         self.text = ""       # the message being streamed now
         self.meta = {}       # model, turns, usage, cost
         self.stopped = False  # set by Stop
+        self.options = {}     # agent options given to the prompt
 
     def add_text(self, text):
         """Record a finished piece of the agent's text; the stream starts over."""
@@ -706,7 +803,7 @@ class Progress:
                   "result": self.calls[e[1]][2],
                   "cells": [{"index": i, "id": c, "first_line": ln} for i, c, ln in e[2]]}
                  for e in self.events]
-        return {"meta": self.meta, "steps": steps}
+        return {"meta": self.meta, "options": self.options, "steps": steps}
 
 
 async def _show_progress(write, progress, last, stop):
@@ -754,12 +851,13 @@ def _save(cell_id, name, text):
         return f"not saved ({e})"
 
 
-def save_sent(cell_id, system, tools, context):
+def save_sent(cell_id, system, tools, context, options=None):
     """Save the exact request of a Run next to the notebook; return the path or why it failed."""
     names = BUILTIN_TOOLS + list(PAGE_TOOLS) + [t.name for t in tools]
+    extra = f"# Options\n\n{options_text(options)}\n\n" if options else ""
     return _save(cell_id, f"sent-{cell_id}.md",
                  f"# System prompt\n\n{system}\n\n# Tools\n\n{', '.join(names)}\n\n"
-                 f"# Message\n\n{context}\n")
+                 f"{extra}# Message\n\n{context}\n")
 
 
 def save_trace(cell_id, progress, answer):
@@ -778,11 +876,12 @@ async def run_prompt(cell_id):
         async with _showing(lambda t: write_answer(cell_id, t), progress):
             ctx = _context()
             text, kind = _prompts[cell_id][0], _kinds.get(cell_id, "prompt")
+            progress.options = check_options(_options.get(cell_id, {}))
             context = build_context(ctx, cell_id, text, kind)
             tools = user_tools(text, ctx.globals)
             sent = (len(context_cells(ctx, cell_id)), len(context))
             system = ANNOTATE_PROMPT if kind == "annotate" else SYSTEM_PROMPT
-            saved = save_sent(cell_id, system, tools, context)
+            saved = save_sent(cell_id, system, tools, context, progress.options)
             answer = await ask(context, tools, calls, system, progress)
     except asyncio.CancelledError:
         _unregister(cell_id, task)
@@ -794,6 +893,7 @@ async def run_prompt(cell_id):
         answer = f"**Error:** {e}"
     _unregister(cell_id, task)
     trace = save_trace(cell_id, progress, answer) if sent else None
+    answer = visuals(answer)
     details = run_details(sent, calls, time.monotonic() - start, saved, progress, trace)
     await write_answer(cell_id, f"{answer.rstrip()}\n\n{details}")
 
@@ -1309,8 +1409,8 @@ def page_tool(name):
     return tool(name, inspect.getdoc(fn), schema)(handler)
 
 
-def agent_options(user_fns, system_prompt=SYSTEM_PROMPT):
-    """Build the agent options: system prompt, built-in tools, page and user tool servers."""
+def agent_options(user_fns, system_prompt=SYSTEM_PROMPT, extra=None):
+    """Build the agent options: system prompt, tools, tool servers, and the prompt's options."""
     servers = {"page": create_sdk_mcp_server(name="page", tools=[page_tool(n) for n in PAGE_TOOLS])}
     allowed = BUILTIN_TOOLS + [f"mcp__page__{n}" for n in PAGE_TOOLS]
     if user_fns:
@@ -1318,7 +1418,7 @@ def agent_options(user_fns, system_prompt=SYSTEM_PROMPT):
         allowed += [f"mcp__user__{t.name}" for t in user_fns]
     return ClaudeAgentOptions(system_prompt=system_prompt, tools=list(BUILTIN_TOOLS),
                               mcp_servers=servers, allowed_tools=allowed,
-                              include_partial_messages=True)
+                              include_partial_messages=True, **(extra or {}))
 
 
 def _result_text(block):
@@ -1345,7 +1445,8 @@ async def ask(context, user_fns=(), calls=None, system_prompt=SYSTEM_PROMPT, pro
     answer, pending = "", {}
     if progress is not None:
         progress.calls = calls
-    options = agent_options(list(user_fns), system_prompt)
+    options = agent_options(list(user_fns), system_prompt,
+                            progress.options if progress is not None else None)
     async for message in query(prompt=context, options=options):
         if isinstance(message, AssistantMessage):
             top = message.parent_tool_use_id is None

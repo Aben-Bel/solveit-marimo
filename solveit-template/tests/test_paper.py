@@ -427,3 +427,16 @@ def test_template_markdown_cells_show_only_rendered_text():
         seen["md" if is_md else "other"].append(hidden)
     assert seen["md"] == [True] * 4
     assert seen["other"] and not any(seen["other"])
+
+
+def test_starter_prompt_shows_its_options_with_defaults():
+    """dialog.py's first prompt lists model, effort and thinking, each None (Claude Code's default)."""
+    from pathlib import Path
+    tree = ast.parse((Path(__file__).parent.parent / "dialog.py").read_text())
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Name) and n.func.id == "prompt"]
+    first = calls[0]
+    assert first.args[0].value == "Help me restate the problem."
+    assert {k.arg: k.value.value for k in first.keywords} == {"model": None, "effort": None,
+                                                              "thinking": None}
+    assert solveit.check_options({k.arg: None for k in first.keywords}) == {}
