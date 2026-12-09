@@ -16,7 +16,7 @@ This document specifies a template folder for solving problems in a marimo noteb
 ```
 solveit-template/
   README.md
-  pyproject.toml
+  pyproject.toml      # also [tool.marimo.runtime] auto_instantiate = true
   .gitignore          # .venv/, __marimo__/
   solveit.py          # all production code
   dialog.py           # starter notebook
@@ -184,6 +184,8 @@ The starter notebook contains, in order:
 3. A note `## 2. Make a plan` with the text: *A related problem? A simpler or partial problem? Work backwards? An auxiliary element? Split into parts? Are all the data used?* Then a prompt cell with empty text.
 4. A note `## 3. Carry out the plan` with the text: *A few lines at a time. Check every output.* Then a prompt cell with empty text.
 5. A note `## 4. Look back` with the text: *Check the result. Another method? Does it generalise? What was learned?* Then a prompt cell with empty text.
+
+`pyproject.toml` sets `[tool.marimo.runtime] auto_instantiate = true`, which overrides the user's global marimo setting for this folder only. Opening a notebook then runs every cell, so notes and answers render and prompts get working buttons; this never calls the agent, since prompt and `load_paper` cells only draw buttons. (With auto-run off, marimo shows saved outputs for notes but none for answers, and buttons do not work until the cells run.)
 
 The four notes are saved with `@app.cell(hide_code=True)`, so they show only their rendered text, like answers; the import and prompt cells show their code.
 
